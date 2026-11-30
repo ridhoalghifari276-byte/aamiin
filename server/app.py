@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from faces import FaceEngine
+from objects import ObjectEngine
 import pqtalkie
 
 app = FastAPI(title="ESP32-S3 Bodycam Gateway")
@@ -466,6 +467,7 @@ audio_q: queue.Queue = queue.Queue(maxsize=int(os.getenv("AUDIO_Q_MAX", "1024"))
 INGEST_WORKERS = int(os.getenv("INGEST_WORKERS", "8"))
 lock = threading.RLock()
 face_engine: FaceEngine | None = None
+object_engine: ObjectEngine | None = None
 device_state: dict[str, dict] = {}
 # device_id -> active /ws/device WebSocket. Used to push server-side events
 # (currently peer-SOS broadcasts) back to every connected bodycam without
@@ -504,8 +506,10 @@ LIVE_MAX_SIDE = 640
 # Frames above this are record-HD. Viewers get a downscaled copy, not the original.
 LIVE_PREVIEW_MAX = 48 * 1024
 FACE_INTERVAL_SEC = 0.75
+OBJECT_INTERVAL_SEC = 1.25
 MAX_RECORDINGS_PER_DEVICE = 80
 last_face_submit: dict[str, float] = defaultdict(float)
+last_object_submit: dict[str, float] = defaultdict(float)
 WS_IDLE_SEC = 45.0
 # 10-user scene: 6 simultaneous MJPEG viewers was the hard wall — bump to 32
 # so 10 viewers + headroom for recordings doesn't trigger 503s.
@@ -519,8 +523,9 @@ def ingest_loop():
         item = ingest_q.get()
         device, data, rec_path, do_face = item[:4]
         preview = bool(item[4]) if len(item) > 4 else False
+        do_object = bool(item[5]) if len(item) > 5 else False
         try:
-            process_frame_work(device, data, rec_path, do_face, preview)
+            process_frame_work(device, data, rec_path, do_face, preview, do_object)
         except Exception as e:
             print(f"[frame] ingest error: {e}", flush=True)
 
@@ -1366,6 +1371,20 @@ def _face_due(device: str, now: float) -> bool:
     return True
 
 
+def _object_due(device: str, now: float) -> bool:
+    """Schedule YOLO object detection slightly slower than face passes."""
+    if object_engine is None:
+        return False
+    if not object_engine.watching(device):
+        return False
+    n = max(1, len(online_ids()))
+    interval = max(OBJECT_INTERVAL_SEC, 0.25 * n)
+    if (now - last_object_submit[device]) < interval:
+        return False
+    last_object_submit[device] = now
+    return True
+
+
 def enqueue_frame(item: tuple):
     try:
         ingest_q.put_nowait(item)
@@ -1395,13 +1414,13 @@ def accept_jpeg(device: str, data: bytes, session_id: str | None, session_mode: 
             touch_device(device)
             video_bytes[device] += len(data)
             video_frames[device] += 1
-    rec_path, do_face = claim_frame_work(device, now, session_id, session_mode)
-    if heavy or rec_path is not None or do_face:
-        enqueue_frame((device, data, rec_path, do_face, heavy))
+    rec_path, do_face, do_object = claim_frame_work(device, now, session_id, session_mode)
+    if heavy or rec_path is not None or do_face or do_object:
+        enqueue_frame((device, data, rec_path, do_face, heavy, do_object))
 
 
 def claim_frame_work(device: str, now: float, session_id: str | None, session_mode: str | None):
-    """Decide whether this frame needs CPU (recording to disk / face detect)."""
+    """Decide whether this frame needs CPU (recording / face / YOLO detect)."""
     rec_path = None
     need_mkdir = None
     with lock:
@@ -1414,18 +1433,26 @@ def claim_frame_work(device: str, now: float, session_id: str | None, session_mo
             rec_path = sess.frames_dir / f"{sess.frame_count:06d}.jpg"
             sess.frame_count += 1
         do_face = _face_due(device, now)
+        do_object = _object_due(device, now)
     if need_mkdir is not None:
         try:
             need_mkdir.mkdir(parents=True, exist_ok=True)
         except Exception as e:
             print(f"[frame] mkdir {need_mkdir}: {e}", flush=True)
             rec_path = None
-    return rec_path, do_face
+    return rec_path, do_face, do_object
 
 
-def process_frame_work(device: str, data: bytes, rec_path, do_face: bool, preview: bool = False):
-    """Cold path: recording, face check, or HD→LD preview. Never on the event loop."""
-    if rec_path is None and not do_face and not preview:
+def process_frame_work(
+    device: str,
+    data: bytes,
+    rec_path,
+    do_face: bool,
+    preview: bool = False,
+    do_object: bool = False,
+):
+    """Cold path: recording, face/YOLO check, or HD→LD preview. Never on the event loop."""
+    if rec_path is None and not do_face and not do_object and not preview:
         return
     arr = np.frombuffer(data, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -1441,10 +1468,14 @@ def process_frame_work(device: str, data: bytes, rec_path, do_face: bool, previe
         rec_bytes = _encode_jpg(img, 88)
         if rec_bytes:
             rec_path.write_bytes(rec_bytes)
-    if do_face and face_engine is not None:
+    need_ai = (do_face and face_engine is not None) or (do_object and object_engine is not None)
+    if need_ai:
         small = _encode_jpg(_scale_fit(img, LIVE_MAX_SIDE), 68)
         if small:
-            face_engine.submit(device, small)
+            if do_face and face_engine is not None:
+                face_engine.submit(device, small)
+            if do_object and object_engine is not None:
+                object_engine.submit(device, small)
 
 
 def append_frame(device: str, data: bytes, session_id: str | None, session_mode: str | None = None):
@@ -1453,7 +1484,7 @@ def append_frame(device: str, data: bytes, session_id: str | None, session_mode:
 
 @app.on_event("startup")
 def load_index():
-    global face_engine
+    global face_engine, object_engine
     idx = BASE / "recordings.json"
     if idx.exists():
         try:
@@ -1466,10 +1497,12 @@ def load_index():
     except Exception as e:
         print(f"[recordings] recover: {e}", flush=True)
     face_engine = FaceEngine(BASE)
+    object_engine = ObjectEngine()
     for i in range(INGEST_WORKERS):
         threading.Thread(target=ingest_loop, name=f"frame-ingest-{i}", daemon=True).start()
     threading.Thread(target=audio_loop, name="audio-ingest", daemon=True).start()
     print(f"[face] engine ready · frame workers={INGEST_WORKERS} · audio worker=1", flush=True)
+    print("[objects] YOLO engine ready", flush=True)
     if API_TOKEN or DEVICE_API_TOKENS:
         print("[api] external live API enabled at /api/v1/ext", flush=True)
     else:
@@ -1509,6 +1542,7 @@ def health():
             if video_frames[d]
         }
     faces_n = len(face_engine.captures) if face_engine else 0
+    objects_n = len(object_engine.list_detections(None)) if object_engine else 0
     radios = pqtalkie.status()
     for d, st in list(states.items()):
         copy = dict(st)
@@ -1532,6 +1566,8 @@ def health():
         "device_state": states,
         "recordings": len(recordings_index),
         "faces": faces_n,
+        "objects": objects_n,
+        "yolo": bool(object_engine and object_engine.ai_url),
         "camera_rotate": CAMERA_ROTATE,
         "pqtalkie_url": pqtalkie.PQTALKIE_URL,
         "target_fps": TARGET_FPS,
@@ -2273,7 +2309,7 @@ async def ws_live_audio(websocket: WebSocket, device: str = "bodycam-01", raw: i
 
 @app.websocket("/ws/live")
 async def ws_live(websocket: WebSocket, device: str = "bodycam-01"):
-    """Browser video socket: newest JPEG as sent by the cam, plus face overlay.
+    """Browser video socket: newest JPEG as sent by the cam, plus face/YOLO overlay.
 
     Audio deliberately lives on /ws/liveaudio instead of here.
     """
@@ -2283,9 +2319,10 @@ async def ws_live(websocket: WebSocket, device: str = "bodycam-01"):
     )
     last_jpeg_ts = -1.0
     last_overlay = ""
+    last_objects = ""
 
     async def sender():
-        nonlocal last_jpeg_ts, last_overlay
+        nonlocal last_jpeg_ts, last_overlay, last_objects
         while True:
             t0 = time.monotonic()
             with lock:
@@ -2300,6 +2337,12 @@ async def ws_live(websocket: WebSocket, device: str = "bodycam-01"):
                     blob = json.dumps({"t": "faces", **ov}, separators=(",", ":"))
                     if blob != last_overlay:
                         last_overlay = blob
+                        await websocket.send_text(blob)
+                if object_engine:
+                    ov = object_engine.live_overlay(device)
+                    blob = json.dumps({"t": "objects", **ov}, separators=(",", ":"))
+                    if blob != last_objects:
+                        last_objects = blob
                         await websocket.send_text(blob)
 
             # 10-user scene: 0.015 = 67 fps poll, fine for 30 fps. Lower to
@@ -2425,6 +2468,34 @@ def faces_watch(device: str = "", on: int = 1):
         raise HTTPException(400, "device required")
     face_engine.note_watch(device, bool(on))
     return {"ok": True, "device": device, "watching": face_engine.watching(device)}
+
+
+@app.get("/api/v1/objects")
+def list_objects(device: str | None = None):
+    if not object_engine:
+        return {"ok": False, "items": [], "status": {}}
+    status = object_engine.status(device) if device else object_engine.status(None)
+    items = object_engine.list_detections(device)
+    return {"ok": True, "status": status, "items": items}
+
+
+@app.post("/api/v1/objects/enable")
+def objects_enable(device: str = "bodycam-01", enabled: int = 1):
+    if not object_engine:
+        raise HTTPException(503, "object engine not ready")
+    object_engine.set_enabled(device, bool(enabled))
+    return {"ok": True, "device": device, "enabled": bool(enabled)}
+
+
+@app.post("/api/v1/objects/watch")
+def objects_watch(device: str = "", on: int = 1):
+    if not object_engine:
+        raise HTTPException(503, "object engine not ready")
+    device = (device or "").strip()
+    if not device:
+        raise HTTPException(400, "device required")
+    object_engine.note_watch(device, bool(on))
+    return {"ok": True, "device": device, "watching": object_engine.watching(device)}
 
 
 @app.patch("/api/v1/faces/{face_id}")
@@ -2634,9 +2705,10 @@ async def ws_ext_live(websocket: WebSocket, device: str = "bodycam-01"):
     )
     last_jpeg_ts = -1.0
     last_overlay = ""
+    last_objects = ""
 
     async def sender():
-        nonlocal last_jpeg_ts, last_overlay
+        nonlocal last_jpeg_ts, last_overlay, last_objects
         while True:
             t0 = time.monotonic()
             with lock:
@@ -2650,6 +2722,12 @@ async def ws_ext_live(websocket: WebSocket, device: str = "bodycam-01"):
                     blob = json.dumps({"t": "faces", **ov}, separators=(",", ":"))
                     if blob != last_overlay:
                         last_overlay = blob
+                        await websocket.send_text(blob)
+                if object_engine:
+                    ov = object_engine.live_overlay(unit)
+                    blob = json.dumps({"t": "objects", **ov}, separators=(",", ":"))
+                    if blob != last_objects:
+                        last_objects = blob
                         await websocket.send_text(blob)
             await asyncio.sleep(0.015)
 

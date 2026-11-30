@@ -533,13 +533,15 @@
     .feed.nightvision canvas.feed-video {
       filter: grayscale(1) brightness(1.3) contrast(1.2) sepia(1) hue-rotate(65deg) saturate(3.2);
     }
-    .face-layer {
+    .face-layer,
+    .object-layer {
       position: absolute;
       inset: 0;
       z-index: 3;
       pointer-events: none;
       overflow: hidden;
     }
+    .object-layer { z-index: 2; }
     .face-box {
       position: absolute;
       border: 2px solid var(--cyan);
@@ -560,6 +562,67 @@
       max-width: 220px;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .object-box {
+      position: absolute;
+      border: 2px solid #f0b429;
+      box-shadow: 0 0 0 1px rgba(0,0,0,0.4);
+    }
+    .object-box.priority {
+      border-color: #ff6b3d;
+    }
+    .object-box span {
+      position: absolute;
+      left: -2px;
+      top: -1.35em;
+      background: rgba(18, 10, 0, 0.88);
+      border: 1px solid rgba(240, 180, 41, 0.5);
+      color: #f0b429;
+      font-family: "Orbitron", sans-serif;
+      font-size: 0.58rem;
+      letter-spacing: 0.08em;
+      padding: 0.12rem 0.35rem;
+      white-space: nowrap;
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .object-box.priority span {
+      color: #ff8f66;
+      border-color: rgba(255, 107, 61, 0.55);
+    }
+    .object-panel {
+      margin-top: 0.65rem;
+      border: 1px solid rgba(240, 180, 41, 0.25);
+      background: rgba(8, 10, 14, 0.55);
+      padding: 0.55rem 0.7rem;
+      max-height: 140px;
+      overflow: auto;
+    }
+    .object-panel ul {
+      list-style: none;
+      margin: 0.35rem 0 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .object-panel li {
+      font-size: 0.72rem;
+      letter-spacing: 0.04em;
+      padding: 0.18rem 0.45rem;
+      border: 1px solid rgba(240, 180, 41, 0.35);
+      color: #f0b429;
+      background: rgba(240, 180, 41, 0.08);
+    }
+    .object-panel li.priority {
+      border-color: rgba(255, 107, 61, 0.5);
+      color: #ff8f66;
+      background: rgba(255, 107, 61, 0.1);
+    }
+    .object-panel .empty {
+      opacity: 0.55;
+      font-size: 0.75rem;
     }
     .feed-empty {
       position: absolute; inset: 0;
@@ -1236,6 +1299,11 @@
           <div id="focus-label" class="ov-status">NO UNIT SELECTED</div>
         </div>
         <div id="wall" class="wall"></div>
+        <div class="object-panel" id="object-panel">
+          <div class="strip-label">Objek terdeteksi (YOLO)</div>
+          <div id="object-empty" class="empty">Menunggu deteksi…</div>
+          <ul id="object-list" hidden></ul>
+        </div>
         <div class="strip-wrap">
           <div class="strip-label">Online Preview · Max 10</div>
           <div id="stream-strip" class="stream-strip"></div>
@@ -1411,6 +1479,8 @@
     let stripIds = [];
     let speakerOn = false;
     let faceOn = true;
+    let objectsOn = true;
+    let lastObjectMsg = null;
     let uiRecMode = null;
     let deviceRecMode = null;
     let deviceStreamOn = true;
@@ -1663,6 +1733,9 @@
             if (msg && msg.t === "faces") {
               drawFaceOverlay(msg);
             }
+            if (msg && msg.t === "objects") {
+              drawObjectOverlay(msg);
+            }
           } catch (_) {}
           return;
         }
@@ -1766,6 +1839,7 @@
       const f = feeds.get(currentDevice);
       if (f && shownBmp && isVisualLive()) paintLiveBitmap(f, shownBmp);
       if (lastFaceMsg) drawFaceOverlay(lastFaceMsg);
+      if (lastObjectMsg) drawObjectOverlay(lastObjectMsg);
     }
 
     function coverBox(img, x, y, bw, bh, iw, ih) {
@@ -1808,6 +1882,70 @@
         const label = names[i] || "UNKNOWN";
         el.innerHTML = "<span>" + label + "</span>";
         f.faceLayer.appendChild(el);
+      });
+    }
+
+    function renderObjectList(st) {
+      const list = document.getElementById("object-list");
+      const empty = document.getElementById("object-empty");
+      if (!list || !empty) return;
+      list.innerHTML = "";
+      if (!objectsOn || !st || st.enabled === false) {
+        empty.hidden = false;
+        empty.textContent = objectsOn ? "Menunggu deteksi…" : "Deteksi objek OFF";
+        list.hidden = true;
+        return;
+      }
+      const labels = st.labels || [];
+      const scores = st.scores || [];
+      const pri = st.priority || [];
+      if (!labels.length) {
+        empty.hidden = false;
+        empty.textContent = "Tidak ada objek di frame ini";
+        list.hidden = true;
+        return;
+      }
+      empty.hidden = true;
+      list.hidden = false;
+      labels.forEach((label, i) => {
+        const li = document.createElement("li");
+        if (pri[i]) li.className = "priority";
+        const pct = Math.round(((scores[i] || 0) * 100));
+        li.textContent = (label || "object") + " " + pct + "%";
+        list.appendChild(li);
+      });
+    }
+
+    function drawObjectOverlay(st) {
+      lastObjectMsg = st || null;
+      renderObjectList(st);
+      const f = feeds.get(currentDevice);
+      if (!f || !f.objectLayer) return;
+      f.objectLayer.innerHTML = "";
+      if (!objectsOn || !st || st.enabled === false) return;
+      const boxes = st.bboxes || [];
+      const labels = st.labels || [];
+      const scores = st.scores || [];
+      const pri = st.priority || [];
+      const fw = (st.frame && st.frame[0]) || 0;
+      const fh = (st.frame && st.frame[1]) || 0;
+      const target = f.liveCanvas || f.img;
+      boxes.forEach((b, i) => {
+        const src = fw && fh
+          ? mapViewBox(b[0], b[1], b[2], b[3], fw, fh)
+          : { x: b[0], y: b[1], w: b[2], h: b[3], ow: fw, oh: fh };
+        const mapped = coverBox(target, src.x, src.y, src.w, src.h, src.ow, src.oh);
+        if (!mapped) return;
+        const el = document.createElement("div");
+        el.className = "object-box" + (pri[i] ? " priority" : "");
+        el.style.left = mapped.left + "px";
+        el.style.top = mapped.top + "px";
+        el.style.width = mapped.width + "px";
+        el.style.height = mapped.height + "px";
+        const pct = Math.round(((scores[i] || 0) * 100));
+        const label = (labels[i] || "object") + " " + pct + "%";
+        el.innerHTML = "<span>" + label + "</span>";
+        f.objectLayer.appendChild(el);
       });
     }
     function fileUrl(rel, download) {
@@ -2023,6 +2161,7 @@
     }
 
     let faceWatchDevice = "";
+    let objectWatchDevice = "";
 
     function watchFace(device, on) {
       const id = (device || "").trim();
@@ -2039,10 +2178,33 @@
       ).catch(() => {});
     }
 
+    function watchObjects(device, on) {
+      const id = (device || "").trim();
+      const want = !!on && !!id && !document.hidden && objectsOn;
+      const prev = objectWatchDevice;
+      if (prev && prev !== id) {
+        fetch("/api/v1/objects/watch?device=" + encodeURIComponent(prev) + "&on=0", { method: "POST" }).catch(() => {});
+      }
+      objectWatchDevice = want ? id : "";
+      if (!id) return;
+      fetch(
+        "/api/v1/objects/watch?device=" + encodeURIComponent(id) + "&on=" + (want ? "1" : "0"),
+        { method: "POST" }
+      ).catch(() => {});
+    }
+
     async function setFaceEnabled(on) {
       faceOn = on;
       updateFeedControls();
       watchFace(currentDevice, on);
+      if (!on && lastFaceMsg) drawFaceOverlay(lastFaceMsg);
+    }
+
+    async function setObjectsEnabled(on) {
+      objectsOn = on;
+      updateFeedControls();
+      watchObjects(currentDevice, on);
+      drawObjectOverlay(lastObjectMsg || { enabled: on, bboxes: [], labels: [], scores: [], priority: [], frame: [0, 0] });
     }
 
     async function startUiRecord(mode) {
@@ -2109,6 +2271,10 @@
         f.btnRecV.textContent = rec === "video" ? "Stop Video" : "Rec Video";
         f.btnFace.classList.toggle("on", faceOn);
         f.btnFace.textContent = faceOn ? "Face ON" : "Face OFF";
+        if (f.btnObjects) {
+          f.btnObjects.classList.toggle("on", objectsOn);
+          f.btnObjects.textContent = objectsOn ? "YOLO ON" : "YOLO OFF";
+        }
         let status = "STANDBY";
         if (rec) status = "REC " + rec.toUpperCase() + (deviceRecMode === rec ? " (ESP)" : "");
         else if (speakerOn) status = "AUDIO MONITOR";
@@ -2185,6 +2351,9 @@
       const liveCanvas = document.createElement("canvas");
       liveCanvas.className = "feed-video";
 
+      const objectLayer = document.createElement("div");
+      objectLayer.className = "object-layer";
+
       const faceLayer = document.createElement("div");
       faceLayer.className = "face-layer";
 
@@ -2209,12 +2378,14 @@
           '<button type="button" class="ov-btn rec" data-act="rec-audio">Rec Audio</button>' +
           '<button type="button" class="ov-btn rec" data-act="rec-video">Rec Video</button>' +
           '<button type="button" class="ov-btn" data-act="face">Face ON</button>' +
+          '<button type="button" class="ov-btn" data-act="objects">YOLO ON</button>' +
           '<span class="ov-status" data-status>STANDBY</span>' +
         '</div>';
 
       root.appendChild(tag);
       root.appendChild(liveCanvas);
       root.appendChild(img);
+      root.appendChild(objectLayer);
       root.appendChild(faceLayer);
       root.appendChild(empty);
       root.appendChild(overlay);
@@ -2225,6 +2396,7 @@
       const btnRecA = overlay.querySelector('[data-act="rec-audio"]');
       const btnRecV = overlay.querySelector('[data-act="rec-video"]');
       const btnFace = overlay.querySelector('[data-act="face"]');
+      const btnObjects = overlay.querySelector('[data-act="objects"]');
       const btnRot = overlay.querySelector('[data-act="rot"]');
       const btnFlipV = overlay.querySelector('[data-act="flip-v"]');
       const btnFlipH = overlay.querySelector('[data-act="flip-h"]');
@@ -2257,6 +2429,10 @@
         e.stopPropagation();
         setFaceEnabled(!faceOn);
       });
+      btnObjects.addEventListener("click", (e) => {
+        e.stopPropagation();
+        setObjectsEnabled(!objectsOn);
+      });
       btnRot.addEventListener("click", (e) => {
         e.stopPropagation();
         viewRotate = (viewRotate + 90) % 360;
@@ -2279,7 +2455,7 @@
         repaintLiveOrient();
       });
 
-      const entry = { root, img, liveCanvas, empty, liveEl, canvas, btnSpeaker, btnRecA, btnRecV, btnFace, btnRot, btnFlipV, btnFlipH, statusEl, faceLayer };
+      const entry = { root, img, liveCanvas, empty, liveEl, canvas, btnSpeaker, btnRecA, btnRecV, btnFace, btnObjects, btnRot, btnFlipV, btnFlipH, statusEl, faceLayer, objectLayer };
       feeds.set(deviceId, entry);
       updateOrientButtons();
       return entry;
@@ -2772,8 +2948,10 @@
       renderDeviceList();
       updateOpsMap(true);
       watchFace(id, faceOn);
+      watchObjects(id, objectsOn);
 
       setFaceEnabled(faceOn);
+      setObjectsEnabled(objectsOn);
       refreshFaces();
       refreshRecordings();
       fetch("/api/v1/device/state?device=" + encodeURIComponent(id), { cache: "no-store" })
@@ -3208,6 +3386,7 @@
     renderDeviceList();
     refreshDevices();
     setFaceEnabled(faceOn);
+    setObjectsEnabled(objectsOn);
     autoSpeakerFromDevice = true;
     setSpeaker(true).catch(() => {});
     document.addEventListener("pointerdown", () => {
@@ -3218,11 +3397,13 @@
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         watchFace(currentDevice, false);
+        watchObjects(currentDevice, false);
         stopLiveCall();
         stopAudioSocket();
         return;
       }
       watchFace(currentDevice, faceOn);
+      watchObjects(currentDevice, objectsOn);
       startLiveCall(currentDevice);
       if (speakerOn) startAudioSocket(currentDevice);
       refreshDevices();
@@ -3234,6 +3415,9 @@
     setInterval(() => {
       if (!document.hidden && faceOn && currentDevice && currentView() === "live") {
         watchFace(currentDevice, true);
+      }
+      if (!document.hidden && objectsOn && currentDevice && currentView() === "live") {
+        watchObjects(currentDevice, true);
       }
     }, 3000);
     setInterval(() => {
