@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,10 @@ from app.face_engine import analyze_faces_bgr, engine_status, warmup
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 ONNX_PATH = MODELS_DIR / "yolov8n.onnx"
+YOLO_ONNX_URL = os.environ.get(
+    "YOLO_ONNX_URL",
+    "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx",
+)
 
 # COCO class names (YOLOv8)
 COCO_NAMES = [
@@ -49,10 +55,39 @@ HOG.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 _ort_session = None
 
 
+def ensure_yolo_onnx() -> bool:
+    """Download YOLOv8n ONNX if missing (build may have skipped due to bad URL)."""
+    try:
+        if ONNX_PATH.is_file() and ONNX_PATH.stat().st_size > 1_000_000:
+            return True
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = ONNX_PATH.with_suffix(".onnx.part")
+        print(f"[yolo] downloading {YOLO_ONNX_URL}", flush=True)
+        urllib.request.urlretrieve(YOLO_ONNX_URL, tmp)
+        if not tmp.is_file() or tmp.stat().st_size < 1_000_000:
+            tmp.unlink(missing_ok=True)
+            print("[yolo] download failed or file too small", flush=True)
+            return False
+        tmp.replace(ONNX_PATH)
+        print(f"[yolo] ready {ONNX_PATH} ({ONNX_PATH.stat().st_size} bytes)", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[yolo] ensure failed: {exc}", flush=True)
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Preload InsightFace so M530 face scan never hits cold-start 503."""
+    """Preload YOLO weights + InsightFace so first request is warm."""
     loop = asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(None, ensure_yolo_onnx)
+    except Exception:
+        pass
+    try:
+        await loop.run_in_executor(None, _get_yolo_session)
+    except Exception:
+        pass
     try:
         await loop.run_in_executor(None, warmup)
     except Exception:
@@ -67,6 +102,8 @@ def _get_yolo_session():
     global _ort_session
     if _ort_session is not None:
         return _ort_session
+    if not ONNX_PATH.exists():
+        ensure_yolo_onnx()
     if not ONNX_PATH.exists():
         return None
     try:

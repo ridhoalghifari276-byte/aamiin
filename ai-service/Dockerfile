@@ -14,11 +14,14 @@ COPY app ./app
 ENV INSIGHTFACE_ROOT=/app/models/insightface
 ENV INSIGHTFACE_MODEL=buffalo_l
 
-# YOLOv8n ONNX (optional — falls back to HOG if missing)
+# YOLOv8n ONNX — Ultralytics assets only ship .pt; use a public ONNX mirror.
+# Fail the build if the model cannot be fetched (HOG fallback alone is too weak).
 RUN mkdir -p app/models \
-    && (curl -fsSL -o app/models/yolov8n.onnx \
-      https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n.onnx \
-      || echo "YOLO model download skipped")
+    && curl -fL --retry 5 --retry-delay 2 \
+         -o app/models/yolov8n.onnx \
+         "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx" \
+    && test -s app/models/yolov8n.onnx \
+    && python -c "from pathlib import Path; p=Path('app/models/yolov8n.onnx'); assert p.stat().st_size>1_000_000, p.stat().st_size"
 
 # Pre-download InsightFace buffalo_l weights (det + recognition)
 RUN python -c "\
