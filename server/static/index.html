@@ -2826,6 +2826,13 @@
         renderDeviceList();
         updateOpsMap(false);
         if (stMap[currentDevice]) await syncFromDeviceState(stMap[currentDevice]);
+	const activeMode = (data.active_sessions || {})[currentDevice] || null;
+        if (activeMode === "video" || activeMode === "audio") {
+          deviceRecMode = activeMode;
+        } else {
+          deviceRecMode = null;
+        }
+        updateFeedControls();
       } catch (_) {
         healthFail += 1;
         netStatusEl.textContent = "Link lost";

@@ -818,8 +818,13 @@ def extract_thumb_from_mp4(item: dict) -> str | None:
 
 
 def auth(device, token):
-    if not device or token != TOKEN:
+    if not device or not token:
         raise HTTPException(401, "unauthorized")
+    if token == TOKEN:
+        return
+    if DEVICE_API_TOKENS.get(device) == token:
+        return
+    raise HTTPException(401, "unauthorized")
 
 
 def _bearer(authorization: str | None) -> str:
@@ -2051,7 +2056,24 @@ async def ws_device(websocket: WebSocket):
     await websocket.accept()
     device = websocket.query_params.get("device") or ""
     token = websocket.query_params.get("token") or ""
-    if not device or token != TOKEN:
+    import json
+    import hmac
+
+    device_tokens = json.loads(
+        os.getenv("BODYCAM_API_TOKENS", "{}")
+    )
+    expected_token = device_tokens.get(device)
+
+    if expected_token is not None:
+        authorized = bool(token) and hmac.compare_digest(
+            token, expected_token
+        )
+    else:
+        authorized = bool(device and token) and hmac.compare_digest(
+            token, TOKEN
+        )
+
+    if not device or not authorized:
         await websocket.close(code=1008)
         return
     touch_device(device)
@@ -2124,7 +2146,18 @@ async def ws_audio(websocket: WebSocket):
     await websocket.accept()
     device = websocket.query_params.get("device") or ""
     token = websocket.query_params.get("token") or ""
-    if not device or token != TOKEN:
+    import json
+    import hmac
+
+    device_tokens = json.loads(os.getenv("BODYCAM_API_TOKENS", "{}"))
+    expected_token = device_tokens.get(device)
+
+    if expected_token is not None:
+        authorized = bool(token) and hmac.compare_digest(token, expected_token)
+    else:
+        authorized = bool(device and token) and hmac.compare_digest(token, TOKEN)
+
+    if not device or not authorized:
         await websocket.close(code=4401)
         return
     print(f"[ws-audio] connected {device}", flush=True)
