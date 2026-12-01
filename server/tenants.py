@@ -266,6 +266,96 @@ class TenantStore:
             self.save()
             return user
 
+    @staticmethod
+    def _gen_password(n: int = 10) -> str:
+        alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        return "".join(secrets.choice(alphabet) for _ in range(max(6, n)))
+
+    def _next_bodycam_ids(self, count: int) -> list[str]:
+        """Allocate bodycam-XX ids not already locked to another tenant group."""
+        count = max(0, int(count))
+        out: list[str] = []
+        # Prefer ids that do not exist yet.
+        n = 1
+        while len(out) < count and n <= 200:
+            did = f"bodycam-{n:02d}"
+            if did not in self.devices:
+                out.append(did)
+            n += 1
+        # Then reuse units still on the default group.
+        n = 1
+        while len(out) < count and n <= 200:
+            did = f"bodycam-{n:02d}"
+            binding = self.devices.get(did)
+            if binding and binding.group_id == DEFAULT_GROUP_ID and did not in out:
+                out.append(did)
+            n += 1
+        if len(out) < count:
+            raise ValueError("not enough free bodycam slots (bodycam-01..200)")
+        return out
+
+    def provision_group(
+        self,
+        group_id: str,
+        name: str,
+        user_count: int = 1,
+        device_count: int = 0,
+        device_ids: list[str] | None = None,
+        username_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a group + N dashboard users + assign bodycam device slots.
+
+        Bodycam ESP still uses the shared BODYCAM_TOKEN. Only device_id differs.
+        """
+        group = self.create_group(group_id, name)
+        prefix = (username_prefix or group.id).strip().lower().replace(" ", "")
+        user_count = max(0, min(50, int(user_count or 0)))
+        created_users: list[dict[str, str]] = []
+        for i in range(1, user_count + 1):
+            base = f"{prefix}{i}" if user_count > 1 else prefix
+            username = base
+            n = 2
+            while username in self.users:
+                username = f"{base}{n}"
+                n += 1
+            password = self._gen_password()
+            user = self.create_user(username, password, "operator", [group.id])
+            created_users.append(
+                {
+                    "username": user.username,
+                    "password": password,
+                    "role": user.role,
+                }
+            )
+
+        assigned: list[dict[str, Any]] = []
+        ids = [str(d).strip() for d in (device_ids or []) if str(d).strip()]
+        if not ids and device_count:
+            with self._lock:
+                ids = self._next_bodycam_ids(int(device_count))
+        for did in ids:
+            binding = self.set_device_group(did, group.id, did)
+            assigned.append(asdict(binding))
+
+        return {
+            "group": asdict(group),
+            "users": created_users,
+            "devices": assigned,
+            "note": (
+                "ESP bodycam tetap pakai BODYCAM_TOKEN bersama di firmware. "
+                "Yang membedakan unit hanya Device ID; grup hanya mengatur siapa yang melihat di dashboard."
+            ),
+        }
+
+    def list_users_for_actor(self, actor: User) -> list[dict]:
+        with self._lock:
+            users = list(self.users.values())
+        out = []
+        for u in sorted(users, key=lambda x: x.username.lower()):
+            if actor.role == "superadmin" or set(u.group_ids) & set(actor.group_ids):
+                out.append(self.public_user(u))
+        return out
+
     def authenticate(self, username: str, password: str) -> User | None:
         username = (username or "").strip().lower()
         with self._lock:

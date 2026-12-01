@@ -134,15 +134,18 @@
     }
     .main[data-view="videos"],
     .main[data-view="faces"],
-    .main[data-view="registry"] {
+    .main[data-view="registry"],
+    .main[data-view="tenants"] {
       grid-template-columns: 220px 1fr;
     }
     .main[data-view="videos"] .rail-right,
     .main[data-view="faces"] .rail-right,
     .main[data-view="registry"] .rail-right,
+    .main[data-view="tenants"] .rail-right,
     .main[data-view="videos"] .stage,
     .main[data-view="faces"] .stage,
-    .main[data-view="registry"] .stage { display: none; }
+    .main[data-view="registry"] .stage,
+    .main[data-view="tenants"] .stage { display: none; }
     .page-view {
       display: none !important;
       min-height: 0;
@@ -159,9 +162,100 @@
     }
     .main[data-view="videos"] #view-videos,
     .main[data-view="faces"] #view-faces,
-    .main[data-view="registry"] #view-registry {
+    .main[data-view="registry"] #view-registry,
+    .main[data-view="tenants"] #view-tenants {
       display: block !important;
     }
+    .tenant-admin-grid {
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: minmax(280px, 420px) 1fr;
+      align-items: start;
+    }
+    @media (max-width: 980px) {
+      .tenant-admin-grid { grid-template-columns: 1fr; }
+    }
+    .tenant-card {
+      border: 1px solid var(--line);
+      background: rgba(0,0,0,0.22);
+      padding: 1rem;
+    }
+    .tenant-card h3 {
+      font-family: "Orbitron", sans-serif;
+      font-size: 0.78rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      margin-bottom: 0.65rem;
+    }
+    .tenant-card label {
+      display: block;
+      font-size: 0.72rem;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin: 0.55rem 0 0.25rem;
+    }
+    .tenant-card input {
+      width: 100%;
+      border: 1px solid var(--line);
+      background: rgba(0,0,0,0.35);
+      color: var(--text);
+      padding: 0.5rem 0.65rem;
+      font: inherit;
+    }
+    .tenant-card .row2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.65rem;
+    }
+    .tenant-card button[type="submit"] {
+      margin-top: 0.9rem;
+      width: 100%;
+      border: 1px solid rgba(62, 224, 255, 0.45);
+      background: rgba(62, 224, 255, 0.12);
+      color: var(--cyan);
+      font-family: "Orbitron", sans-serif;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      font-size: 0.7rem;
+      padding: 0.6rem 0.75rem;
+      cursor: pointer;
+    }
+    .tenant-note {
+      border: 1px solid rgba(62, 224, 255, 0.28);
+      background: rgba(62, 224, 255, 0.06);
+      color: var(--cyan-dim);
+      padding: 0.75rem 0.85rem;
+      font-size: 0.88rem;
+      line-height: 1.45;
+      margin-bottom: 0.85rem;
+    }
+    .tenant-cred {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      border: 1px solid var(--line);
+      background: rgba(0,0,0,0.35);
+      padding: 0.75rem;
+      min-height: 8rem;
+    }
+    .tenant-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+    .tenant-table th, .tenant-table td {
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      padding: 0.45rem 0.35rem;
+    }
+    .tenant-table th {
+      color: var(--muted);
+      font-size: 0.7rem;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+    .nav-btn[hidden] { display: none !important; }
     .side-nav { display: flex; flex-direction: column; gap: 0.4rem; }
     .nav-btn, .nav-link {
       text-align: left;
@@ -1393,6 +1487,7 @@
           <button type="button" class="nav-btn" data-view="videos">Video rekaman<small>Manajemen arsip</small></button>
           <button type="button" class="nav-btn" data-view="faces">Wajah tercapture<small>Deteksi &amp; pengenalan</small></button>
           <button type="button" class="nav-btn" data-view="registry">Wajah terdaftar<small>Database personel</small></button>
+          <button type="button" class="nav-btn" data-view="tenants" id="nav-tenants" hidden>Kelola Grup<small>Superadmin only</small></button>
         </nav>
         <p class="hint">GPIO 1 rekam audio (tahan 7 detik = reset Wi-Fi). GPIO 3 rekam video + suara. GPIO 14 = PTT. GPIO 21 = SOS.</p>
       </aside>
@@ -1462,6 +1557,46 @@
           <div id="enroll-status"></div>
         </form>
         <div id="registry-grid" class="face-grid capture-grid"></div>
+      </section>
+
+      <section class="page-view" id="view-tenants">
+        <h2>Kelola grup (superadmin)</h2>
+        <div class="tenant-note">
+          Token ESP bodycam <strong>satu untuk semua kamera</strong> (<code>BODYCAM_TOKEN</code> di server/firmware).
+          Yang membedakan unit hanya <strong>Device ID</strong> (<code>bodycam-01</code>, <code>bodycam-02</code>, …).
+          Grup mengatur siapa yang boleh melihat kamera di dashboard — bukan token terpisah per grup.
+        </div>
+        <div class="tenant-admin-grid">
+          <form class="tenant-card" id="provision-form">
+            <h3>Buat grup baru</h3>
+            <label for="prov-id">ID grup</label>
+            <input id="prov-id" name="id" placeholder="group1" required pattern="[a-z0-9\-]+" />
+            <label for="prov-name">Nama tampilan</label>
+            <input id="prov-name" name="name" placeholder="Group 1" required />
+            <div class="row2">
+              <div>
+                <label for="prov-users">Jumlah user</label>
+                <input id="prov-users" name="user_count" type="number" min="0" max="50" value="2" />
+              </div>
+              <div>
+                <label for="prov-cams">Jumlah bodycam</label>
+                <input id="prov-cams" name="device_count" type="number" min="0" max="50" value="1" />
+              </div>
+            </div>
+            <label for="prov-prefix">Prefix username (opsional)</label>
+            <input id="prov-prefix" name="username_prefix" placeholder="ops1 → ops11, ops12…" />
+            <label for="prov-devices">Device ID manual (opsional, spasi/koma)</label>
+            <input id="prov-devices" name="device_ids" placeholder="bodycam-03 bodycam-04" />
+            <button type="submit">Buat grup + user + assign cam</button>
+            <div class="err" id="prov-err" style="margin-top:0.55rem;color:var(--red);min-height:1.2em"></div>
+          </form>
+          <div class="tenant-card">
+            <h3>Hasil credentials (tampil sekali)</h3>
+            <div class="tenant-cred" id="prov-result">Belum ada. Setelah buat grup, username/password user dan device ID muncul di sini.</div>
+            <h3 style="margin-top:1rem">Grup &amp; device</h3>
+            <div id="tenant-overview">Memuat…</div>
+          </div>
+        </div>
       </section>
 
       <aside class="rail rail-right">
@@ -1576,6 +1711,10 @@
           ? (authUser.username + " · " + (authUser.role || "operator"))
           : "—";
       }
+      const navTenants = document.getElementById("nav-tenants");
+      if (navTenants) {
+        navTenants.hidden = !(authUser && authUser.role === "superadmin");
+      }
       if (tenantGroupEl) {
         tenantGroupEl.innerHTML = "";
         authGroups.forEach((g) => {
@@ -1591,6 +1730,90 @@
         localStorage.setItem(TENANT_GROUP_KEY, activeGroupId || "");
       }
     }
+
+    async function refreshTenantOverview() {
+      const box = document.getElementById("tenant-overview");
+      if (!box || !authUser || authUser.role !== "superadmin") return;
+      try {
+        const [gRes, dRes, uRes] = await Promise.all([
+          apiFetch("/api/v1/tenants/groups", { cache: "no-store" }),
+          apiFetch("/api/v1/tenants/devices", { cache: "no-store" }),
+          apiFetch("/api/v1/tenants/users", { cache: "no-store" }),
+        ]);
+        const groups = (await gRes.json()).items || [];
+        const devices = (await dRes.json()).items || [];
+        const users = (await uRes.json()).items || [];
+        let html = "<table class='tenant-table'><thead><tr><th>Grup</th><th>User</th><th>Bodycam</th></tr></thead><tbody>";
+        groups.forEach((g) => {
+          const gUsers = users.filter((u) => (u.group_ids || []).includes(g.id)).map((u) => u.username);
+          const gDevs = devices.filter((d) => d.group_id === g.id).map((d) => d.device_id);
+          html +=
+            "<tr><td>" + (g.name || g.id) + "<br/><small>" + g.id + "</small></td>" +
+            "<td>" + (gUsers.join(", ") || "—") + "</td>" +
+            "<td>" + (gDevs.join(", ") || "—") + "</td></tr>";
+        });
+        html += "</tbody></table>";
+        box.innerHTML = html;
+      } catch (e) {
+        box.textContent = "Gagal memuat overview: " + (e.message || e);
+      }
+    }
+
+    (function setupProvisionForm() {
+      const form = document.getElementById("provision-form");
+      const errEl = document.getElementById("prov-err");
+      const resultEl = document.getElementById("prov-result");
+      if (!form) return;
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (errEl) errEl.textContent = "";
+        const body = {
+          id: document.getElementById("prov-id").value.trim(),
+          name: document.getElementById("prov-name").value.trim(),
+          user_count: Number(document.getElementById("prov-users").value || 0),
+          device_count: Number(document.getElementById("prov-cams").value || 0),
+          username_prefix: document.getElementById("prov-prefix").value.trim(),
+          device_ids: document.getElementById("prov-devices").value.trim(),
+        };
+        try {
+          const res = await apiFetch("/api/v1/tenants/groups/provision", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
+          const lines = [];
+          lines.push("GRUP: " + (data.group && data.group.name) + " (" + (data.group && data.group.id) + ")");
+          lines.push("");
+          lines.push("USER DASHBOARD (simpan sekarang):");
+          (data.users || []).forEach((u) => {
+            lines.push("  " + u.username + " / " + u.password);
+          });
+          if (!(data.users || []).length) lines.push("  (tidak ada user baru)");
+          lines.push("");
+          lines.push("BODYCAM DEVICE ID:");
+          (data.devices || []).forEach((d) => {
+            lines.push("  " + d.device_id + " → group " + d.group_id);
+          });
+          if (!(data.devices || []).length) lines.push("  (tidak ada device di-assign)");
+          lines.push("");
+          lines.push("TOKEN ESP (sama untuk semua cam):");
+          lines.push("  " + (data.bodycam_ingest_token || "(lihat BODYCAM_TOKEN di server)"));
+          lines.push("");
+          lines.push(data.bodycam_token_hint || data.note || "");
+          if (resultEl) resultEl.textContent = lines.join("\n");
+          form.reset();
+          document.getElementById("prov-users").value = "2";
+          document.getElementById("prov-cams").value = "1";
+          await restoreSession();
+          refreshTenantOverview();
+          refreshDevices();
+        } catch (e) {
+          if (errEl) errEl.textContent = e.message || "Gagal provision";
+        }
+      });
+    })();
     async function applySession(data) {
       authToken = data.token || authToken;
       authUser = data.user || null;
@@ -3644,6 +3867,7 @@
         if (view === "faces") refreshFaces();
         if (view === "registry") refreshRegistry();
         if (view === "videos") refreshRecordings();
+        if (view === "tenants") refreshTenantOverview();
       });
     });
 

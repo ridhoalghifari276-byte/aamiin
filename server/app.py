@@ -1819,17 +1819,63 @@ async def tenant_create_group(
 ):
     user = current_user(authorization, x_tenant_token, required=True)
     assert user is not None and tenant_store is not None
-    if user.role not in ("admin", "superadmin"):
-        raise HTTPException(403, "admin only")
+    if user.role != "superadmin":
+        raise HTTPException(403, "superadmin only")
     body = await req.json()
     try:
         group = tenant_store.create_group(str(body.get("id") or ""), str(body.get("name") or ""))
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    if user.role == "admin" and group.id not in user.group_ids:
-        user.group_ids.append(group.id)
-        tenant_store.save()
     return {"ok": True, "group": group.__dict__}
+
+
+@app.post("/api/v1/tenants/groups/provision")
+async def tenant_provision_group(
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    """Superadmin wizard: create group + N users + assign bodycam slots."""
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    if user.role != "superadmin":
+        raise HTTPException(403, "superadmin only")
+    body = await req.json()
+    device_ids = body.get("device_ids") or []
+    if isinstance(device_ids, str):
+        device_ids = [x.strip() for x in device_ids.replace(",", " ").split() if x.strip()]
+    try:
+        result = tenant_store.provision_group(
+            group_id=str(body.get("id") or ""),
+            name=str(body.get("name") or ""),
+            user_count=int(body.get("user_count") or 0),
+            device_count=int(body.get("device_count") or 0),
+            device_ids=list(device_ids),
+            username_prefix=str(body.get("username_prefix") or "") or None,
+        )
+    except (ValueError, KeyError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {
+        "ok": True,
+        **result,
+        "bodycam_ingest_token": TOKEN,
+        "bodycam_token_hint": (
+            "Semua ESP pakai token ingest yang sama (BODYCAM_TOKEN). "
+            "Isi Device ID berbeda per unit (bodycam-01, bodycam-02, ...)."
+        ),
+    }
+
+
+@app.get("/api/v1/tenants/users")
+def tenant_list_users(
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    if user.role not in ("admin", "superadmin"):
+        raise HTTPException(403, "admin only")
+    return {"ok": True, "items": tenant_store.list_users_for_actor(user)}
 
 
 @app.get("/api/v1/tenants/devices")
@@ -1851,13 +1897,11 @@ async def tenant_assign_device(
 ):
     user = current_user(authorization, x_tenant_token, required=True)
     assert user is not None and tenant_store is not None
-    if user.role not in ("admin", "superadmin"):
-        raise HTTPException(403, "admin only")
+    if user.role != "superadmin":
+        raise HTTPException(403, "superadmin only")
     body = await req.json()
     group_id = str(body.get("group_id") or "").strip()
     label = body.get("label")
-    if user.role != "superadmin" and group_id not in user.group_ids:
-        raise HTTPException(403, "group not allowed")
     try:
         binding = tenant_store.set_device_group(
             device_id, group_id, None if label is None else str(label)
@@ -1877,17 +1921,13 @@ async def tenant_create_user(
 ):
     user = current_user(authorization, x_tenant_token, required=True)
     assert user is not None and tenant_store is not None
-    if user.role not in ("admin", "superadmin"):
-        raise HTTPException(403, "admin only")
+    if user.role != "superadmin":
+        raise HTTPException(403, "superadmin only")
     body = await req.json()
     group_ids = [str(g) for g in (body.get("group_ids") or [])]
     role = str(body.get("role") or "operator")
-    if user.role != "superadmin":
-        if role == "superadmin":
-            raise HTTPException(403, "cannot create superadmin")
-        for gid in group_ids:
-            if gid not in user.group_ids:
-                raise HTTPException(403, f"group not allowed: {gid}")
+    if role == "superadmin":
+        raise HTTPException(403, "cannot create another superadmin here")
     try:
         created = tenant_store.create_user(
             str(body.get("username") or ""),
