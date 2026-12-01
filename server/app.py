@@ -13,6 +13,7 @@ import numpy as np
 
 from faces import FaceEngine
 from objects import ObjectEngine
+from tenants import TenantStore, User, DEFAULT_GROUP_ID
 import pqtalkie
 
 app = FastAPI(title="ESP32-S3 Bodycam Gateway")
@@ -467,7 +468,12 @@ INGEST_WORKERS = int(os.getenv("INGEST_WORKERS", "12"))
 lock = threading.RLock()
 face_engine: FaceEngine | None = None
 object_engine: ObjectEngine | None = None
+tenant_store: TenantStore | None = None
 device_state: dict[str, dict] = {}
+TENANT_SECRET = os.getenv("TENANT_SECRET", TOKEN or "bodycam-tenant-secret")
+TENANT_ADMIN_USER = os.getenv("TENANT_ADMIN_USER", "admin")
+TENANT_ADMIN_PASSWORD = os.getenv("TENANT_ADMIN_PASSWORD", "admin123")
+TENANT_AUTH_REQUIRED = os.getenv("TENANT_AUTH_REQUIRED", "1").strip() not in ("0", "false", "False")
 # device_id -> active /ws/device WebSocket. Used to push server-side events
 # (currently peer-SOS broadcasts) back to every connected bodycam without
 # routing through the dashboard.
@@ -842,6 +848,44 @@ def _bearer(authorization: str | None) -> str:
     if authorization and authorization.lower().startswith("bearer "):
         return authorization[7:].strip()
     return ""
+
+
+def _tenant_token(
+    authorization: str | None = None,
+    x_tenant_token: str | None = None,
+    access_token: str | None = None,
+) -> str:
+    return (access_token or x_tenant_token or _bearer(authorization) or "").strip()
+
+
+def current_user(
+    authorization: str | None = None,
+    x_tenant_token: str | None = None,
+    access_token: str | None = None,
+    required: bool | None = None,
+) -> User | None:
+    """Resolve dashboard user from bearer/tenant token."""
+    need = TENANT_AUTH_REQUIRED if required is None else required
+    if tenant_store is None:
+        if need:
+            raise HTTPException(503, "tenant store not ready")
+        return None
+    token = _tenant_token(authorization, x_tenant_token, access_token)
+    user = tenant_store.user_from_token(token) if token else None
+    if need and user is None:
+        raise HTTPException(401, "login required")
+    return user
+
+
+def require_device_access(user: User | None, device: str) -> None:
+    if user is None or tenant_store is None:
+        return
+    device = (device or "").strip()
+    if not device:
+        raise HTTPException(400, "device required")
+    tenant_store.ensure_device(device)
+    if not tenant_store.can_access_device(user, device):
+        raise HTTPException(403, "device not in your group")
 
 
 def _incoming_api_token(
@@ -1586,7 +1630,7 @@ def append_frame(device: str, data: bytes, session_id: str | None, session_mode:
 
 @app.on_event("startup")
 def load_index():
-    global face_engine, object_engine
+    global face_engine, object_engine, tenant_store
     idx = BASE / "recordings.json"
     if idx.exists():
         try:
@@ -1598,6 +1642,14 @@ def load_index():
         persist_recordings_index()
     except Exception as e:
         print(f"[recordings] recover: {e}", flush=True)
+    tenant_store = TenantStore(BASE, TENANT_SECRET)
+    seed = [f"bodycam-{i:02d}" for i in range(1, 21)]
+    seed += [f"stress-{i:02d}" for i in range(0, 20)]
+    tenant_store.bootstrap(
+        admin_user=TENANT_ADMIN_USER,
+        admin_password=TENANT_ADMIN_PASSWORD,
+        seed_devices=seed,
+    )
     face_engine = FaceEngine(BASE)
     object_engine = ObjectEngine()
     for i in range(INGEST_WORKERS):
@@ -1605,6 +1657,12 @@ def load_index():
     threading.Thread(target=audio_loop, name="audio-ingest", daemon=True).start()
     print(f"[face] engine ready · frame workers={INGEST_WORKERS} · audio worker=1", flush=True)
     print("[objects] YOLO engine ready", flush=True)
+    print(
+        f"[tenant] auth={'on' if TENANT_AUTH_REQUIRED else 'off'} "
+        f"groups={len(tenant_store.groups)} users={len(tenant_store.users)} "
+        f"devices={len(tenant_store.devices)}",
+        flush=True,
+    )
     if API_TOKEN or DEVICE_API_TOKENS:
         print("[api] external live API enabled at /api/v1/ext", flush=True)
     else:
@@ -1710,6 +1768,198 @@ def health():
     }
 
 
+@app.post("/api/v1/auth/login")
+async def auth_login(req: Request):
+    if tenant_store is None:
+        raise HTTPException(503, "tenant store not ready")
+    body = await req.json()
+    username = str(body.get("username") or "")
+    password = str(body.get("password") or "")
+    user = tenant_store.authenticate(username, password)
+    if not user:
+        raise HTTPException(401, "invalid username or password")
+    token = tenant_store.issue_token(user)
+    return {
+        "ok": True,
+        "token": token,
+        "user": tenant_store.public_user(user),
+        "groups": tenant_store.list_groups_for_user(user),
+    }
+
+
+@app.get("/api/v1/auth/me")
+def auth_me(
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    return {
+        "ok": True,
+        "user": tenant_store.public_user(user),
+        "groups": tenant_store.list_groups_for_user(user),
+    }
+
+
+@app.get("/api/v1/tenants/groups")
+def tenant_groups(
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    return {"ok": True, "items": tenant_store.list_groups_for_user(user)}
+
+
+@app.post("/api/v1/tenants/groups")
+async def tenant_create_group(
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    if user.role not in ("admin", "superadmin"):
+        raise HTTPException(403, "admin only")
+    body = await req.json()
+    try:
+        group = tenant_store.create_group(str(body.get("id") or ""), str(body.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if user.role == "admin" and group.id not in user.group_ids:
+        user.group_ids.append(group.id)
+        tenant_store.save()
+    return {"ok": True, "group": group.__dict__}
+
+
+@app.get("/api/v1/tenants/devices")
+def tenant_devices(
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    return {"ok": True, "items": tenant_store.list_devices_for_user(user)}
+
+
+@app.put("/api/v1/tenants/devices/{device_id}")
+async def tenant_assign_device(
+    device_id: str,
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    if user.role not in ("admin", "superadmin"):
+        raise HTTPException(403, "admin only")
+    body = await req.json()
+    group_id = str(body.get("group_id") or "").strip()
+    label = body.get("label")
+    if user.role != "superadmin" and group_id not in user.group_ids:
+        raise HTTPException(403, "group not allowed")
+    try:
+        binding = tenant_store.set_device_group(
+            device_id, group_id, None if label is None else str(label)
+        )
+    except KeyError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "device": binding.__dict__}
+
+
+@app.post("/api/v1/tenants/users")
+async def tenant_create_user(
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    if user.role not in ("admin", "superadmin"):
+        raise HTTPException(403, "admin only")
+    body = await req.json()
+    group_ids = [str(g) for g in (body.get("group_ids") or [])]
+    role = str(body.get("role") or "operator")
+    if user.role != "superadmin":
+        if role == "superadmin":
+            raise HTTPException(403, "cannot create superadmin")
+        for gid in group_ids:
+            if gid not in user.group_ids:
+                raise HTTPException(403, f"group not allowed: {gid}")
+    try:
+        created = tenant_store.create_user(
+            str(body.get("username") or ""),
+            str(body.get("password") or ""),
+            role,
+            group_ids,
+        )
+    except (ValueError, KeyError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, "user": tenant_store.public_user(created)}
+
+
+@app.get("/api/v1/ops/status")
+def ops_status(
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+    group_id: str | None = None,
+):
+    """Authenticated dashboard status — devices filtered by tenant group."""
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    raw = health()
+    allowed_groups = tenant_store.group_ids_for_user(user)
+    if group_id:
+        if user.role != "superadmin" and group_id not in allowed_groups:
+            raise HTTPException(403, "group not allowed")
+        focus_groups = {group_id}
+    else:
+        focus_groups = allowed_groups
+
+    for did in list(raw.get("devices") or []) + list((raw.get("device_state") or {}).keys()):
+        tenant_store.ensure_device(did)
+    devices = [
+        did
+        for did in (raw.get("devices") or [])
+        if tenant_store.device_group(did) in focus_groups
+    ]
+
+    state = {}
+    for did, st in (raw.get("device_state") or {}).items():
+        if tenant_store.device_group(did) in focus_groups:
+            state[did] = st
+    ages = {
+        did: age
+        for did, age in (raw.get("last_frame_age") or {}).items()
+        if tenant_store.device_group(did) in focus_groups
+    }
+    recent = {
+        did: fps
+        for did, fps in (raw.get("video_fps_recent") or {}).items()
+        if tenant_store.device_group(did) in focus_groups
+    }
+    return {
+        "ok": True,
+        "user": tenant_store.public_user(user),
+        "groups": tenant_store.list_groups_for_user(user),
+        "active_group_id": group_id,
+        "devices": devices,
+        "device_state": state,
+        "last_frame_age": ages,
+        "video_fps_recent": recent,
+        "ai_throttle": raw.get("ai_throttle"),
+        "yolo": raw.get("yolo"),
+        "camera_rotate": raw.get("camera_rotate"),
+        "active_sessions": {
+            did: mode
+            for did, mode in (raw.get("active_sessions") or {}).items()
+            if tenant_store.device_group(did) in focus_groups
+        },
+    }
+
+
 @app.post("/api/v1/device/state")
 async def post_device_state(
     req: Request,
@@ -1718,6 +1968,8 @@ async def post_device_state(
 ):
     """ESP reports stream/audio/video button state for dashboard sync."""
     auth(x_device_id, x_token)
+    if tenant_store is not None and x_device_id:
+        tenant_store.ensure_device(x_device_id)
     body = {}
     try:
         body = await req.json()
@@ -1797,7 +2049,13 @@ async def post_device_state(
 
 
 @app.get("/api/v1/device/state")
-def get_device_state(device: str = "bodycam-01"):
+def get_device_state(
+    device: str = "bodycam-01",
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    require_device_access(user, device)
     with lock:
         st = device_state.get(device)
     radio = pqtalkie.status(device) or {}
@@ -1837,13 +2095,19 @@ def get_device_state(device: str = "bodycam-01"):
 
 
 @app.post("/api/v1/ptt-token")
-async def set_ptt_token(req: Request):
+async def set_ptt_token(
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
     """Save the PQTALKIE kiosk token from the radio web for this bodycam."""
+    user = current_user(authorization, x_tenant_token, required=True)
     body = await req.json()
     device = (body.get("device") or "").strip()
     token = (body.get("token") or "").strip()
     if not device:
         raise HTTPException(400, "device required")
+    require_device_access(user, device)
     pqtalkie.set_device_token(device, token)
     return {"ok": True, "device": device, "ptt_radio": pqtalkie.status(device)}
 
@@ -1946,8 +2210,15 @@ async def session_stop(
 
 
 @app.post("/api/v1/record/start")
-async def ui_record_start(device: str = "bodycam-01", mode: str = "audio"):
+async def ui_record_start(
+    device: str = "bodycam-01",
+    mode: str = "audio",
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
     """Start in-memory recording from UI for a live device (no device token)."""
+    user = current_user(authorization, x_tenant_token, required=True)
+    require_device_access(user, device)
     mode = mode.lower()
     if mode not in ("audio", "video"):
         raise HTTPException(400, "mode must be audio|video")
@@ -1967,7 +2238,13 @@ async def ui_record_start(device: str = "bodycam-01", mode: str = "audio"):
 
 
 @app.post("/api/v1/record/stop")
-async def ui_record_stop(device: str = "bodycam-01"):
+async def ui_record_stop(
+    device: str = "bodycam-01",
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    require_device_access(user, device)
     with lock:
         sid = device_active.get(device)
         if not sid or sid not in sessions:
@@ -1978,9 +2255,22 @@ async def ui_record_stop(device: str = "bodycam-01"):
 
 
 @app.get("/api/v1/recordings")
-def list_recordings(device: str | None = None):
+def list_recordings(
+    device: str | None = None,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
+    if device:
+        require_device_access(user, device)
     with lock:
         items = list(recordings_index)
+    items = [
+        r
+        for r in items
+        if tenant_store.can_access_device(user, str(r.get("device") or ""))
+    ]
     devices = sorted({str(r.get("device")) for r in items if r.get("device")})
     if device:
         items = [r for r in items if r.get("device") == device]
@@ -2003,11 +2293,20 @@ def list_recordings(device: str | None = None):
 
 
 @app.get("/api/v1/recordings/file")
-def get_recording_file(path: str, download: int = 0):
+def get_recording_file(
+    path: str,
+    download: int = 0,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+    access_token: str | None = None,
+):
     """Serve a recording file. download=1 forces attachment + filename."""
+    user = current_user(authorization, x_tenant_token, access_token, required=True)
     rel = Path(path)
     if rel.is_absolute() or ".." in rel.parts:
         raise HTTPException(400, "invalid path")
+    if rel.parts:
+        require_device_access(user, rel.parts[0])
     full = (BASE / rel).resolve()
     if not str(full).startswith(str(BASE.resolve())) or not full.exists():
         raise HTTPException(404, "not found")
@@ -2036,12 +2335,19 @@ def get_recording_file(path: str, download: int = 0):
 
 
 @app.get("/api/v1/recordings/thumb")
-def get_recording_thumb(session_id: str):
+def get_recording_thumb(
+    session_id: str,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+    access_token: str | None = None,
+):
     """JPEG still from a video recording (YouTube-style thumbnail)."""
+    user = current_user(authorization, x_tenant_token, access_token, required=True)
     with lock:
         item = next((r for r in recordings_index if r.get("session_id") == session_id), None)
     if not item:
         raise HTTPException(404, "not found")
+    require_device_access(user, str(item.get("device") or ""))
     rel = extract_thumb_from_mp4(item)
     if not rel:
         raise HTTPException(404, "no thumbnail")
@@ -2088,14 +2394,29 @@ def delete_recording(session_id: str) -> bool:
 
 
 @app.delete("/api/v1/recordings")
-def api_delete_recording(session_id: str):
+def api_delete_recording(
+    session_id: str,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    with lock:
+        item = next((r for r in recordings_index if r.get("session_id") == session_id), None)
+    if not item:
+        raise HTTPException(404, "not found")
+    require_device_access(user, str(item.get("device") or ""))
     if not delete_recording(session_id):
         raise HTTPException(404, "not found")
     return {"ok": True, "session_id": session_id}
 
 
 @app.post("/api/v1/recordings/bulk-delete")
-async def api_bulk_delete_recordings(req: Request):
+async def api_bulk_delete_recordings(
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     body = await req.json()
     ids = body.get("session_ids") or []
     device = (body.get("device") or "").strip() or None
@@ -2103,6 +2424,7 @@ async def api_bulk_delete_recordings(req: Request):
     with lock:
         items = list(recordings_index)
     if not ids and device:
+        require_device_access(user, device)
         ids = [
             r.get("session_id")
             for r in items
@@ -2110,7 +2432,16 @@ async def api_bulk_delete_recordings(req: Request):
         ]
     n = 0
     for sid in ids:
-        if sid and delete_recording(str(sid)):
+        if not sid:
+            continue
+        item = next((r for r in items if r.get("session_id") == sid), None)
+        if not item:
+            continue
+        try:
+            require_device_access(user, str(item.get("device") or ""))
+        except HTTPException:
+            continue
+        if delete_recording(str(sid)):
             n += 1
     return {"ok": True, "deleted": n}
 
@@ -2139,7 +2470,15 @@ def upright_latest(device: str) -> bytes | None:
 
 
 @app.get("/api/v1/latest.jpg")
-def latest_jpg(device: str = "bodycam-01", annotate: int = 0):
+def latest_jpg(
+    device: str = "bodycam-01",
+    annotate: int = 0,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+    access_token: str | None = None,
+):
+    user = current_user(authorization, x_tenant_token, access_token, required=True)
+    require_device_access(user, device)
     data = upright_latest(device)
     if data is None:
         return JSONResponse({"error": "no frame"}, 404)
@@ -2153,7 +2492,19 @@ def latest_jpg(device: str = "bodycam-01", annotate: int = 0):
 
 
 @app.get("/api/v1/mjpeg")
-async def mjpeg(request: Request, device: str = "bodycam-01", annotate: int = 0):
+async def mjpeg(
+    request: Request,
+    device: str = "bodycam-01",
+    annotate: int = 0,
+    access_token: str | None = None,
+):
+    user = current_user(
+        request.headers.get("authorization"),
+        request.headers.get("x-tenant-token"),
+        access_token,
+        required=True,
+    )
+    require_device_access(user, device)
     global _mjpeg_live
     with _mjpeg_gate:
         if _mjpeg_live >= MJPEG_MAX:
@@ -2228,6 +2579,8 @@ async def ws_device(websocket: WebSocket):
     if not device or not authorized:
         await websocket.close(code=1008)
         return
+    if tenant_store is not None:
+        tenant_store.ensure_device(device)
     touch_device(device)
     print(f"[ws-device] connected {device}", flush=True)
     with _sockets_lock:
@@ -2377,7 +2730,12 @@ async def ws_audio(websocket: WebSocket):
 
 
 @app.websocket("/ws/liveaudio")
-async def ws_live_audio(websocket: WebSocket, device: str = "bodycam-01", raw: int = 0):
+async def ws_live_audio(
+    websocket: WebSocket,
+    device: str = "bodycam-01",
+    raw: int = 0,
+    access_token: str | None = None,
+):
     """Browser voice socket — audio only, on its own TCP connection.
 
     Voice used to share /ws/live with the JPEGs, so every 20 ms packet queued
@@ -2389,6 +2747,13 @@ async def ws_live_audio(websocket: WebSocket, device: str = "bodycam-01", raw: i
     rather than /api/v1/pcm because the chunked HTTP stream silently loses
     chunks when the reader falls behind, which corrupts any measurement.
     """
+    token = access_token or websocket.query_params.get("access_token")
+    try:
+        user = current_user(None, None, token, required=True)
+        require_device_access(user, device)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     ring = audio_raw if raw else audio_live
     last_seq = 0
@@ -2424,11 +2789,18 @@ async def ws_live_audio(websocket: WebSocket, device: str = "bodycam-01", raw: i
 
 
 @app.websocket("/ws/live")
-async def ws_live(websocket: WebSocket, device: str = "bodycam-01"):
+async def ws_live(websocket: WebSocket, device: str = "bodycam-01", access_token: str | None = None):
     """Browser video socket: newest JPEG as sent by the cam, plus face/YOLO overlay.
 
     Audio deliberately lives on /ws/liveaudio instead of here.
     """
+    token = access_token or websocket.query_params.get("access_token")
+    try:
+        user = current_user(None, None, token, required=True)
+        require_device_access(user, device)
+    except HTTPException:
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     await websocket.send_text(
         json.dumps({"t": "cfg", "rotate": CAMERA_ROTATE}, separators=(",", ":"))
@@ -2474,25 +2846,52 @@ async def ws_live(websocket: WebSocket, device: str = "bodycam-01"):
 
 
 @app.get("/api/v1/faces")
-def list_faces(device: str | None = None, limit: int = 40):
+def list_faces(
+    device: str | None = None,
+    limit: int = 40,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
     if not face_engine:
         return {"ok": False, "items": [], "status": {}, "devices": []}
+    if device:
+        require_device_access(user, device)
     status = face_engine.status(device) if device else {}
     items = face_engine.list_captures(device, limit=limit) if limit else []
+    items = [c for c in items if tenant_store.can_access_device(user, str(c.get("device") or ""))]
+    devices = [
+        d for d in face_engine.capture_devices() if tenant_store.can_access_device(user, d)
+    ]
     return {
         "ok": True,
         "status": status,
         "items": items,
-        "devices": face_engine.capture_devices(),
+        "devices": devices,
     }
 
 
 @app.get("/api/v1/faces/registered")
-def list_registered_faces(device: str | None = None):
+def list_registered_faces(
+    device: str | None = None,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    assert user is not None and tenant_store is not None
     if not face_engine:
         return {"ok": False, "items": []}
-    # Registered faces are a single global gallery, not split per device.
-    return {"ok": True, "items": face_engine.list_registered(None)}
+    items = face_engine.list_registered(None)
+    # Keep identities whose sample devices are visible to this tenant.
+    filtered = []
+    for item in items:
+        devs = item.get("devices") or ([item.get("device")] if item.get("device") else [])
+        if any(tenant_store.can_access_device(user, str(d)) for d in devs if d):
+            filtered.append(item)
+        elif user.role == "superadmin":
+            filtered.append(item)
+    return {"ok": True, "items": filtered}
 
 
 @app.post("/api/v1/faces/enroll")
@@ -2500,8 +2899,12 @@ async def enroll_face_upload(
     file: UploadFile = File(...),
     label: str = Form(...),
     device: str = Form("bodycam-01"),
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
 ):
     """Register a name + photo so live recognition can match this person."""
+    user = current_user(authorization, x_tenant_token, required=True)
+    require_device_access(user, device)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
     label = (label or "").strip()
@@ -2520,15 +2923,31 @@ async def enroll_face_upload(
 
 
 @app.post("/api/v1/faces/bulk-delete")
-async def bulk_delete_faces(req: Request):
+async def bulk_delete_faces(
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
     body = await req.json()
     ids = body.get("ids") or []
     device = (body.get("device") or "").strip() or None
     if ids:
-        n = face_engine.delete_captures([str(i) for i in ids])
+        allowed = []
+        for fid in ids:
+            item = next((c for c in face_engine.list_captures(None, limit=5000) if c.get("id") == str(fid)), None)
+            if not item:
+                continue
+            try:
+                require_device_access(user, str(item.get("device") or ""))
+            except HTTPException:
+                continue
+            allowed.append(str(fid))
+        n = face_engine.delete_captures(allowed) if allowed else 0
     elif device:
+        require_device_access(user, device)
         n = face_engine.delete_unlabeled_for_device(device)
     else:
         raise HTTPException(400, "ids or device required")
@@ -2536,22 +2955,41 @@ async def bulk_delete_faces(req: Request):
 
 
 @app.delete("/api/v1/faces/{face_id}")
-def delete_face(face_id: str):
+def delete_face(
+    face_id: str,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
+    item = next((c for c in face_engine.list_captures(None, limit=5000) if c.get("id") == face_id), None)
+    if not item:
+        raise HTTPException(404, "face not found")
+    require_device_access(user, str(item.get("device") or ""))
     if not face_engine.delete_capture(face_id):
         raise HTTPException(404, "face not found")
     return {"ok": True, "id": face_id}
 
 
 @app.post("/api/v1/faces/{face_id}/register")
-async def register_face(face_id: str, req: Request):
+async def register_face(
+    face_id: str,
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
     body = await req.json()
     label = (body.get("label") or "").strip()
     if not label:
         raise HTTPException(400, "label required")
+    existing = next((c for c in face_engine.list_captures(None, limit=5000) if c.get("id") == face_id), None)
+    if not existing:
+        raise HTTPException(404, "face not found")
+    require_device_access(user, str(existing.get("device") or ""))
     item = face_engine.set_label(face_id, label)
     if not item:
         raise HTTPException(404, "face not found")
@@ -2559,15 +2997,36 @@ async def register_face(face_id: str, req: Request):
 
 
 @app.delete("/api/v1/faces/registered/{label}")
-def unregister_face(label: str):
+def unregister_face(
+    label: str,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
+    assert tenant_store is not None and user is not None
+    items = face_engine.list_registered(None)
+    for item in items:
+        if item.get("label") != label:
+            continue
+        devs = item.get("devices") or ([item.get("device")] if item.get("device") else [])
+        for d in devs:
+            if d:
+                require_device_access(user, str(d))
     n = face_engine.unregister_label(label)
     return {"ok": True, "cleared": n}
 
 
 @app.post("/api/v1/faces/enable")
-def faces_enable(device: str = "bodycam-01", enabled: int = 1):
+def faces_enable(
+    device: str = "bodycam-01",
+    enabled: int = 1,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    require_device_access(user, device)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
     face_engine.set_enabled(device, bool(enabled))
@@ -2575,28 +3034,51 @@ def faces_enable(device: str = "bodycam-01", enabled: int = 1):
 
 
 @app.post("/api/v1/faces/watch")
-def faces_watch(device: str = "", on: int = 1):
+def faces_watch(
+    device: str = "",
+    on: int = 1,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
     """Heartbeat from the dashboard that has this camera fullscreen."""
+    user = current_user(authorization, x_tenant_token, required=True)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
     device = (device or "").strip()
     if not device:
         raise HTTPException(400, "device required")
+    require_device_access(user, device)
     face_engine.note_watch(device, bool(on))
     return {"ok": True, "device": device, "watching": face_engine.watching(device)}
 
 
 @app.get("/api/v1/objects")
-def list_objects(device: str | None = None):
+def list_objects(
+    device: str | None = None,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     if not object_engine:
         return {"ok": False, "items": [], "status": {}}
+    if device:
+        require_device_access(user, device)
     status = object_engine.status(device) if device else object_engine.status(None)
     items = object_engine.list_detections(device)
+    assert tenant_store is not None and user is not None
+    items = [i for i in items if tenant_store.can_access_device(user, str(i.get("device") or ""))]
     return {"ok": True, "status": status, "items": items}
 
 
 @app.post("/api/v1/objects/enable")
-def objects_enable(device: str = "bodycam-01", enabled: int = 1):
+def objects_enable(
+    device: str = "bodycam-01",
+    enabled: int = 1,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
+    require_device_access(user, device)
     if not object_engine:
         raise HTTPException(503, "object engine not ready")
     object_engine.set_enabled(device, bool(enabled))
@@ -2604,21 +3086,38 @@ def objects_enable(device: str = "bodycam-01", enabled: int = 1):
 
 
 @app.post("/api/v1/objects/watch")
-def objects_watch(device: str = "", on: int = 1):
+def objects_watch(
+    device: str = "",
+    on: int = 1,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
+    user = current_user(authorization, x_tenant_token, required=True)
     if not object_engine:
         raise HTTPException(503, "object engine not ready")
     device = (device or "").strip()
     if not device:
         raise HTTPException(400, "device required")
+    require_device_access(user, device)
     object_engine.note_watch(device, bool(on))
     return {"ok": True, "device": device, "watching": object_engine.watching(device)}
 
 
 @app.patch("/api/v1/faces/{face_id}")
-async def label_face(face_id: str, req: Request):
+async def label_face(
+    face_id: str,
+    req: Request,
+    authorization: str | None = Header(None),
+    x_tenant_token: str | None = Header(None),
+):
     """Set label for recognition (registers the face under that name)."""
+    user = current_user(authorization, x_tenant_token, required=True)
     if not face_engine:
         raise HTTPException(503, "face engine not ready")
+    existing = next((c for c in face_engine.list_captures(None, limit=5000) if c.get("id") == face_id), None)
+    if not existing:
+        raise HTTPException(404, "face not found")
+    require_device_access(user, str(existing.get("device") or ""))
     body = await req.json()
     label = body.get("label")
     item = face_engine.set_label(face_id, label)

@@ -31,6 +31,11 @@ services:
       # Optional default if a unit has no entry in PQTALKIE_TOKENS:r/F-Ot-WeXHrP_ZxFW7x3wriRw
       PQTALKIE_TOKEN: ""
       DATA_DIR: /data
+      # Multi-tenant dashboard auth (ESP ingest still uses BODYCAM_TOKEN).
+      TENANT_AUTH_REQUIRED: "1"
+      TENANT_SECRET: bodycam-tenant-X01040688
+      TENANT_ADMIN_USER: admin
+      TENANT_ADMIN_PASSWORD: admin123
       AI_URL: http://ai-service:8001
       AI_STRONG_CAMS: "6"
       AI_MAX_CAMS: "20"

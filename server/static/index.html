@@ -1265,16 +1265,120 @@
       font-size: 0.8rem;
       margin-bottom: 0.5rem;
     }
+    .login-gate {
+      position: fixed;
+      inset: 0;
+      z-index: 10000;
+      display: grid;
+      place-items: center;
+      background:
+        radial-gradient(700px 360px at 20% 0%, rgba(62, 224, 255, 0.12), transparent 55%),
+        rgba(4, 7, 13, 0.96);
+    }
+    .login-gate[hidden] { display: none !important; }
+    .login-card {
+      width: min(420px, 92vw);
+      border: 1px solid var(--line);
+      background: var(--panel);
+      padding: 1.4rem 1.35rem 1.2rem;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.45);
+    }
+    .login-card h2 {
+      font-family: "Orbitron", sans-serif;
+      font-size: 0.95rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      margin-bottom: 0.35rem;
+    }
+    .login-card .sub {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-bottom: 1rem;
+    }
+    .login-card label {
+      display: block;
+      font-size: 0.75rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin: 0.65rem 0 0.25rem;
+    }
+    .login-card input, .tenant-bar select {
+      width: 100%;
+      border: 1px solid var(--line);
+      background: rgba(0,0,0,0.35);
+      color: var(--text);
+      padding: 0.55rem 0.65rem;
+      font: inherit;
+    }
+    .login-card button, .tenant-bar button {
+      margin-top: 1rem;
+      width: 100%;
+      border: 1px solid rgba(62, 224, 255, 0.45);
+      background: rgba(62, 224, 255, 0.12);
+      color: var(--cyan);
+      font-family: "Orbitron", sans-serif;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      font-size: 0.72rem;
+      padding: 0.65rem 0.8rem;
+      cursor: pointer;
+    }
+    .login-card .err {
+      color: var(--red);
+      min-height: 1.2em;
+      margin-top: 0.55rem;
+      font-size: 0.85rem;
+    }
+    .tenant-bar {
+      display: flex;
+      gap: 0.55rem;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .tenant-bar select {
+      width: auto;
+      min-width: 140px;
+      margin: 0;
+    }
+    .tenant-bar button {
+      width: auto;
+      margin: 0;
+      padding: 0.4rem 0.65rem;
+    }
+    .tenant-user {
+      font-size: 0.78rem;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+    }
+    .shell[data-authed="0"] { visibility: hidden; }
   </style>
 </head>
 <body>
-  <div class="shell">
+  <div class="login-gate" id="login-gate">
+    <form class="login-card" id="login-form">
+      <h2>Tenant Login</h2>
+      <p class="sub">Masuk untuk melihat bodycam grup Anda saja.</p>
+      <label for="login-user">Username</label>
+      <input id="login-user" name="username" autocomplete="username" required />
+      <label for="login-pass">Password</label>
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" required />
+      <button type="submit">Masuk</button>
+      <div class="err" id="login-err"></div>
+    </form>
+  </div>
+  <div class="shell" id="app-shell" data-authed="0">
     <header class="topbar">
       <div class="brand">
         <h1>Command Center</h1>
         <span class="tag">ESP32-S3 Bodycam Net</span>
       </div>
       <div class="top-meta">
+        <div class="tenant-bar">
+          <span class="tenant-user" id="tenant-user">—</span>
+          <select id="tenant-group" title="Active group"></select>
+          <button type="button" id="tenant-logout">Logout</button>
+        </div>
         <span class="sys-pill"><span class="dot"></span><span id="net-status">Link standby</span></span>
         <span id="online-count">0 ONLINE</span>
         <span class="clock" id="clock">--:--:--</span>
@@ -1414,6 +1518,153 @@
     // module is not, and a stale jitter buffer is hard to diagnose.
     const PCM_WORKLET_URL = "/static/pcm-player-worklet.js?v=10";
     const BARS = 48;
+    const TENANT_TOKEN_KEY = "bodycam_tenant_token";
+    const TENANT_GROUP_KEY = "bodycam_active_group";
+
+    let authToken = localStorage.getItem(TENANT_TOKEN_KEY) || "";
+    let authUser = null;
+    let authGroups = [];
+    let activeGroupId = localStorage.getItem(TENANT_GROUP_KEY) || "";
+
+    const loginGate = document.getElementById("login-gate");
+    const loginForm = document.getElementById("login-form");
+    const loginErr = document.getElementById("login-err");
+    const appShell = document.getElementById("app-shell");
+    const tenantUserEl = document.getElementById("tenant-user");
+    const tenantGroupEl = document.getElementById("tenant-group");
+    const tenantLogoutBtn = document.getElementById("tenant-logout");
+
+    function authHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      if (authToken) h["Authorization"] = "Bearer " + authToken;
+      return h;
+    }
+    function withAccessToken(url) {
+      if (!authToken) return url;
+      const u = new URL(url, location.origin);
+      u.searchParams.set("access_token", authToken);
+      return u.pathname + u.search;
+    }
+    async function apiFetch(url, opts) {
+      opts = opts || {};
+      opts.headers = authHeaders(opts.headers || {});
+      const res = await fetch(url, opts);
+      if (res.status === 401) {
+        clearAuth(true);
+        throw new Error("login required");
+      }
+      return res;
+    }
+    function clearAuth(show) {
+      authToken = "";
+      authUser = null;
+      authGroups = [];
+      localStorage.removeItem(TENANT_TOKEN_KEY);
+      if (show) showLogin();
+    }
+    function showLogin() {
+      if (appShell) appShell.dataset.authed = "0";
+      if (loginGate) loginGate.hidden = false;
+    }
+    function hideLogin() {
+      if (loginGate) loginGate.hidden = true;
+      if (appShell) appShell.dataset.authed = "1";
+    }
+    function renderTenantChrome() {
+      if (tenantUserEl) {
+        tenantUserEl.textContent = authUser
+          ? (authUser.username + " · " + (authUser.role || "operator"))
+          : "—";
+      }
+      if (tenantGroupEl) {
+        tenantGroupEl.innerHTML = "";
+        authGroups.forEach((g) => {
+          const opt = document.createElement("option");
+          opt.value = g.id;
+          opt.textContent = g.name || g.id;
+          tenantGroupEl.appendChild(opt);
+        });
+        if (!activeGroupId || ![...tenantGroupEl.options].some((o) => o.value === activeGroupId)) {
+          activeGroupId = authGroups[0] ? authGroups[0].id : "";
+        }
+        tenantGroupEl.value = activeGroupId || "";
+        localStorage.setItem(TENANT_GROUP_KEY, activeGroupId || "");
+      }
+    }
+    async function applySession(data) {
+      authToken = data.token || authToken;
+      authUser = data.user || null;
+      authGroups = data.groups || [];
+      if (authToken) localStorage.setItem(TENANT_TOKEN_KEY, authToken);
+      if (!activeGroupId || !authGroups.some((g) => g.id === activeGroupId)) {
+        activeGroupId = authGroups[0] ? authGroups[0].id : "";
+      }
+      localStorage.setItem(TENANT_GROUP_KEY, activeGroupId || "");
+      renderTenantChrome();
+      hideLogin();
+    }
+    async function restoreSession() {
+      if (!authToken) {
+        showLogin();
+        return false;
+      }
+      try {
+        const res = await apiFetch("/api/v1/auth/me", { cache: "no-store" });
+        if (!res.ok) throw new Error("auth");
+        const data = await res.json();
+        await applySession({ token: authToken, user: data.user, groups: data.groups || [] });
+        return true;
+      } catch (_) {
+        clearAuth(true);
+        return false;
+      }
+    }
+    if (loginForm) {
+      loginForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        if (loginErr) loginErr.textContent = "";
+        try {
+          const res = await fetch("/api/v1/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              username: document.getElementById("login-user").value,
+              password: document.getElementById("login-pass").value,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || "Login gagal");
+          await applySession(data);
+          await refreshDevices();
+          setFaceEnabled(faceOn);
+          setObjectsEnabled(objectsOn);
+          autoSpeakerFromDevice = true;
+          setSpeaker(true).catch(() => {});
+        } catch (e) {
+          if (loginErr) loginErr.textContent = e.message || "Login gagal";
+        }
+      });
+    }
+    if (tenantLogoutBtn) {
+      tenantLogoutBtn.addEventListener("click", () => {
+        clearAuth(true);
+        stopLiveCall();
+        stopAudioSocket();
+      });
+    }
+    if (tenantGroupEl) {
+      tenantGroupEl.addEventListener("change", () => {
+        activeGroupId = tenantGroupEl.value || "";
+        localStorage.setItem(TENANT_GROUP_KEY, activeGroupId);
+        currentDevice = "";
+        archiveDevice = "";
+        facesDevice = "";
+        knownDevices.clear();
+        stopLiveCall();
+        stopAudioSocket();
+        refreshDevices();
+      });
+    }
 
     const deviceListEl = document.getElementById("device-list");
     const pttTokenForm = document.getElementById("ptt-token-form");
@@ -1425,7 +1676,7 @@
         const token = (pttTokenInput.value || "").trim();
         pttTokenMsg.textContent = "menyimpan…";
         try {
-          const res = await fetch("/api/v1/ptt-token", {
+          const res = await apiFetch("/api/v1/ptt-token", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ device: currentDevice, token }),
@@ -1549,10 +1800,14 @@
     tickClock();
 
     function streamUrl(device) {
-      return "/api/v1/latest.jpg?device=" + encodeURIComponent(device) + "&annotate=0&t=" + Date.now();
+      return withAccessToken(
+        "/api/v1/latest.jpg?device=" + encodeURIComponent(device) + "&annotate=0&t=" + Date.now()
+      );
     }
     function latestUrl(device) {
-      return "/api/v1/latest.jpg?device=" + encodeURIComponent(device) + "&annotate=0&t=" + Date.now();
+      return withAccessToken(
+        "/api/v1/latest.jpg?device=" + encodeURIComponent(device) + "&annotate=0&t=" + Date.now()
+      );
     }
     function currentView() {
       return appMain ? appMain.dataset.view : "live";
@@ -1709,7 +1964,7 @@
       if (!device) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(
-        proto + "://" + location.host + "/ws/live?device=" + encodeURIComponent(device)
+        proto + "://" + location.host + withAccessToken("/ws/live?device=" + encodeURIComponent(device))
       );
       liveWs = ws;
       ws.binaryType = "arraybuffer";
@@ -1972,7 +2227,7 @@
     function fileUrl(rel, download) {
       let u = "/api/v1/recordings/file?path=" + encodeURIComponent(rel);
       if (download) u += "&download=1";
-      return u;
+      return withAccessToken(u);
     }
 
     function stopAudioSocket() {
@@ -1989,7 +2244,7 @@
       if (!device) return;
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(
-        proto + "://" + location.host + "/ws/liveaudio?device=" + encodeURIComponent(device)
+        proto + "://" + location.host + withAccessToken("/ws/liveaudio?device=" + encodeURIComponent(device))
       );
       ws.binaryType = "arraybuffer";
       audioWs = ws;
@@ -2189,11 +2444,11 @@
       const want = !!on && !!id && !document.hidden && faceOn;
       const prev = faceWatchDevice;
       if (prev && prev !== id) {
-        fetch("/api/v1/faces/watch?device=" + encodeURIComponent(prev) + "&on=0", { method: "POST" }).catch(() => {});
+        apiFetch("/api/v1/faces/watch?device=" + encodeURIComponent(prev) + "&on=0", { method: "POST" }).catch(() => {});
       }
       faceWatchDevice = want ? id : "";
       if (!id) return;
-      fetch(
+      apiFetch(
         "/api/v1/faces/watch?device=" + encodeURIComponent(id) + "&on=" + (want ? "1" : "0"),
         { method: "POST" }
       ).catch(() => {});
@@ -2204,11 +2459,11 @@
       const want = !!on && !!id && !document.hidden && objectsOn;
       const prev = objectWatchDevice;
       if (prev && prev !== id) {
-        fetch("/api/v1/objects/watch?device=" + encodeURIComponent(prev) + "&on=0", { method: "POST" }).catch(() => {});
+        apiFetch("/api/v1/objects/watch?device=" + encodeURIComponent(prev) + "&on=0", { method: "POST" }).catch(() => {});
       }
       objectWatchDevice = want ? id : "";
       if (!id) return;
-      fetch(
+      apiFetch(
         "/api/v1/objects/watch?device=" + encodeURIComponent(id) + "&on=" + (want ? "1" : "0"),
         { method: "POST" }
       ).catch(() => {});
@@ -2230,7 +2485,7 @@
 
     async function startUiRecord(mode) {
       if (uiRecMode) await stopUiRecord();
-      const res = await fetch(
+      const res = await apiFetch(
         "/api/v1/record/start?device=" + encodeURIComponent(currentDevice) + "&mode=" + mode,
         { method: "POST" }
       );
@@ -2244,7 +2499,7 @@
     }
 
     async function stopUiRecord() {
-      const res = await fetch(
+      const res = await apiFetch(
         "/api/v1/record/stop?device=" + encodeURIComponent(currentDevice),
         { method: "POST" }
       );
@@ -2800,7 +3055,9 @@
     function recThumbUrl(r) {
       if (r.thumb) return fileUrl(r.thumb);
       if (r.session_id && r.mp4) {
-        return "/api/v1/recordings/thumb?session_id=" + encodeURIComponent(r.session_id);
+        return withAccessToken(
+          "/api/v1/recordings/thumb?session_id=" + encodeURIComponent(r.session_id)
+        );
       }
       return "";
     }
@@ -2960,7 +3217,9 @@
       const url = new URL(location.href);
       url.searchParams.set("device", id);
       history.replaceState(null, "", url);
-      mjpegLink.href = "/api/v1/mjpeg?device=" + encodeURIComponent(id) + "&annotate=1";
+      mjpegLink.href = withAccessToken(
+        "/api/v1/mjpeg?device=" + encodeURIComponent(id) + "&annotate=1"
+      );
 
       stripIds = computeStripIds();
       lastStripKey = "";
@@ -2975,7 +3234,7 @@
       setObjectsEnabled(objectsOn);
       refreshFaces();
       refreshRecordings();
-      fetch("/api/v1/device/state?device=" + encodeURIComponent(id), { cache: "no-store" })
+      apiFetch("/api/v1/device/state?device=" + encodeURIComponent(id), { cache: "no-store" })
         .then((r) => r.json())
         .then(async (st) => {
           await syncFromDeviceState(st);
@@ -2986,6 +3245,7 @@
     }
 
     async function refreshDevices() {
+      if (!authToken) return;
       if (healthFail && healthFail > 3 && healthFail % 4 !== 0) {
         netStatusEl.textContent = "Link lost";
         return;
@@ -2993,11 +3253,18 @@
       try {
         const ac = new AbortController();
         const to = setTimeout(() => ac.abort(), 4000);
-        const res = await fetch("/health", { cache: "no-store", signal: ac.signal });
+        let url = "/api/v1/ops/status";
+        if (activeGroupId) url += "?group_id=" + encodeURIComponent(activeGroupId);
+        const res = await apiFetch(url, { cache: "no-store", signal: ac.signal });
         clearTimeout(to);
-        if (!res.ok) throw new Error("health failed");
+        if (!res.ok) throw new Error("ops status failed");
         const data = await res.json();
         healthFail = 0;
+        if (data.user) authUser = data.user;
+        if (Array.isArray(data.groups)) {
+          authGroups = data.groups;
+          renderTenantChrome();
+        }
         onlineDevices = Array.isArray(data.devices) ? data.devices : [];
         const ages = data.last_frame_age || {};
         lastFrameAge = Number(ages[currentDevice] != null ? ages[currentDevice] : 99);
@@ -3044,7 +3311,7 @@
       try {
         const unit = facesDevice || currentDevice;
         archiveUnit.textContent = archiveDevice || currentDevice || "—";
-        const res = await fetch(
+        const res = await apiFetch(
           "/api/v1/faces?device=" + encodeURIComponent(unit) + "&limit=80",
           { cache: "no-store" }
         );
@@ -3094,7 +3361,7 @@
       const inp = e.target;
       if (!inp.matches("input[data-id]")) return;
       try {
-        await fetch("/api/v1/faces/" + encodeURIComponent(inp.dataset.id), {
+        await apiFetch("/api/v1/faces/" + encodeURIComponent(inp.dataset.id), {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ label: inp.value.trim() || null }),
@@ -3106,7 +3373,7 @@
       const del = e.target.closest("[data-delete]");
       if (del) {
         try {
-          await fetch("/api/v1/faces/" + encodeURIComponent(del.dataset.delete), { method: "DELETE" });
+          await apiFetch("/api/v1/faces/" + encodeURIComponent(del.dataset.delete), { method: "DELETE" });
           lastFaceIds = "";
           refreshFaces();
         } catch (_) {}
@@ -3121,7 +3388,7 @@
         return;
       }
       try {
-        await fetch("/api/v1/faces/" + encodeURIComponent(btn.dataset.register) + "/register", {
+        await apiFetch("/api/v1/faces/" + encodeURIComponent(btn.dataset.register) + "/register", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ label }),
@@ -3137,7 +3404,7 @@
       const n = all ? "semua wajah tercapture" : (ids.length + " wajah");
       if (!confirm("Hapus " + n + " di " + unit + "?")) return;
       try {
-        await fetch("/api/v1/faces/bulk-delete", {
+        await apiFetch("/api/v1/faces/bulk-delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(all ? { device: unit } : { ids }),
@@ -3170,7 +3437,7 @@
     async function refreshRegistry() {
       if (!registryGrid) return;
       try {
-        const res = await fetch("/api/v1/faces/registered", { cache: "no-store" });
+        const res = await apiFetch("/api/v1/faces/registered", { cache: "no-store" });
         const data = await res.json();
         const items = data.items || [];
         registryGrid.innerHTML = "";
@@ -3195,7 +3462,7 @@
       const btn = e.target.closest("[data-unreg]");
       if (!btn) return;
       try {
-        await fetch("/api/v1/faces/registered/" + btn.dataset.unreg, { method: "DELETE" });
+        await apiFetch("/api/v1/faces/registered/" + btn.dataset.unreg, { method: "DELETE" });
         lastFaceIds = "";
         refreshFaces();
         refreshRegistry();
@@ -3244,7 +3511,7 @@
         btn.disabled = true;
         statusEl.textContent = "Mendaftarkan…";
         try {
-          const res = await fetch("/api/v1/faces/enroll", { method: "POST", body: fd });
+          const res = await apiFetch("/api/v1/faces/enroll", { method: "POST", body: fd });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) {
             throw new Error(data.detail || ("HTTP " + res.status));
@@ -3269,7 +3536,7 @@
       try {
         const unit = archiveDevice || currentDevice;
         archiveUnit.textContent = unit || "—";
-        const res = await fetch(
+        const res = await apiFetch(
           "/api/v1/recordings?device=" + encodeURIComponent(unit),
           { cache: "no-store" }
         );
@@ -3330,7 +3597,7 @@
         const body = allOfTab
           ? { device: unit, mode }
           : { session_ids: sessionIds };
-        await fetch("/api/v1/recordings/bulk-delete", {
+        await apiFetch("/api/v1/recordings/bulk-delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -3343,7 +3610,7 @@
       if (one) {
         const sid = decodeURIComponent(one.dataset.recDel || "");
         if (sid && confirm("Hapus rekaman ini?")) {
-          await fetch("/api/v1/recordings?session_id=" + encodeURIComponent(sid), { method: "DELETE" });
+          await apiFetch("/api/v1/recordings?session_id=" + encodeURIComponent(sid), { method: "DELETE" });
           refreshRecordings();
         }
       }
@@ -3406,17 +3673,23 @@
     });
     renderWall();
     renderDeviceList();
-    refreshDevices();
-    setFaceEnabled(faceOn);
-    setObjectsEnabled(objectsOn);
-    autoSpeakerFromDevice = true;
-    setSpeaker(true).catch(() => {});
+    (async () => {
+      const ok = await restoreSession();
+      if (!ok) return;
+      await refreshDevices();
+      setFaceEnabled(faceOn);
+      setObjectsEnabled(objectsOn);
+      autoSpeakerFromDevice = true;
+      setSpeaker(true).catch(() => {});
+    })();
     document.addEventListener("pointerdown", () => {
+      if (!authToken) return;
       if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
       if (liveSpeakerEl && liveSpeakerEl.srcObject) liveSpeakerEl.play().catch(() => {});
       if (!speakerOn) setSpeaker(true);
     });
     document.addEventListener("visibilitychange", () => {
+      if (!authToken) return;
       if (document.hidden) {
         watchFace(currentDevice, false);
         watchObjects(currentDevice, false);
@@ -3431,31 +3704,32 @@
       refreshDevices();
     });
     setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || !authToken) return;
       refreshDevices();
     }, 2500);
     setInterval(() => {
-      if (!document.hidden && faceOn && currentDevice && currentView() === "live") {
+      if (!authToken || document.hidden) return;
+      if (faceOn && currentDevice && currentView() === "live") {
         watchFace(currentDevice, true);
       }
-      if (!document.hidden && objectsOn && currentDevice && currentView() === "live") {
+      if (objectsOn && currentDevice && currentView() === "live") {
         watchObjects(currentDevice, true);
       }
     }, 3000);
     setInterval(() => {
-      if (document.hidden || currentView() !== "videos") return;
+      if (!authToken || document.hidden || currentView() !== "videos") return;
       refreshRecordings();
     }, 5000);
     setInterval(() => {
-      if (document.hidden || currentView() !== "faces") return;
+      if (!authToken || document.hidden || currentView() !== "faces") return;
       refreshFaces();
     }, 3000);
     setInterval(() => {
-      if (document.hidden || currentView() !== "registry") return;
+      if (!authToken || document.hidden || currentView() !== "registry") return;
       refreshRegistry();
     }, 10000);
     setInterval(() => {
-      if (document.hidden || currentView() !== "live") return;
+      if (!authToken || document.hidden || currentView() !== "live") return;
       streamStripEl.querySelectorAll(".stream-card:not(.showing) img").forEach((img) => {
         const id = img.closest(".stream-card") && img.closest(".stream-card").dataset.device;
         if (id) img.src = streamUrl(id);
