@@ -495,7 +495,9 @@ async def _broadcast_peer_sos(from_device: str, on: bool, quiet: bool = False):
                 print(f"[peer-sos] {from_device}->{dev} on={on}", flush=True)
         except Exception as e:
             print(f"[peer-sos] send to {dev} failed: {e}", flush=True)
-ONLINE_TTL = 8.0
+ONLINE_TTL = float(os.getenv("ONLINE_TTL", "12"))
+video_window_start = time.time()
+video_window_frames: dict[str, int] = defaultdict(int)
 # 10-user scene: target_fps/live_fps were 20/12 — that floor meant viewers
 # never saw more than 12 fps even when the device was pumping 30. Floor matches
 # the OV5640 720p ceiling so the WS/MJPEG sender isn't artificially throttled.
@@ -1351,6 +1353,7 @@ def store_live_frame(device: str, data: bytes) -> float:
         audio_since.setdefault(device, now)
         video_bytes[device] += len(data)
         video_frames[device] += 1
+        video_window_frames[device] += 1
     return now
 
 
@@ -1512,6 +1515,7 @@ def accept_jpeg(device: str, data: bytes, session_id: str | None, session_mode: 
             touch_device(device)
             video_bytes[device] += len(data)
             video_frames[device] += 1
+            video_window_frames[device] += 1
     rec_path, do_face, do_object = claim_frame_work(device, now, session_id, session_mode)
     if heavy or rec_path is not None or do_face or do_object:
         enqueue_frame((device, data, rec_path, do_face, heavy, do_object))
@@ -1616,6 +1620,7 @@ async def arm_watchdog():
 
 @app.get("/health")
 def health():
+    global video_window_start, video_window_frames
     with lock:
         active = {
             d: sessions[s].mode
@@ -1634,11 +1639,23 @@ def health():
             for d, t in audio_since.items()
             if video_bytes[d]
         }
+        # Lifetime average (can look low after idle gaps between stress runs).
         video_fps = {
             d: round(video_frames[d] / max(now - t, 1e-3), 1)
             for d, t in audio_since.items()
             if video_frames[d]
         }
+        # Recent FPS since last health window (~2s+) — trustworthy under stress.
+        win_elapsed = max(0.001, now - video_window_start)
+        video_fps_recent = {
+            d: round(c / win_elapsed, 1)
+            for d, c in list(video_window_frames.items())
+            if c
+        }
+        if win_elapsed >= 2.0:
+            video_window_frames = defaultdict(int)
+            video_window_start = now
+        ages = {d: round(now - t, 2) for d, t in latest_ts.items()}
     faces_n = len(face_engine.captures) if face_engine else 0
     objects_n = len(object_engine.list_detections(None)) if object_engine else 0
     radios = pqtalkie.status()
@@ -1667,18 +1684,18 @@ def health():
         "objects": objects_n,
         "yolo": bool(object_engine and object_engine.ai_url),
         "ai_throttle": ai_throttle_profile(len(devices)),
+        "online_count": len(devices),
         "camera_rotate": CAMERA_ROTATE,
         "pqtalkie_url": pqtalkie.PQTALKIE_URL,
         "target_fps": TARGET_FPS,
         "live_fps": LIVE_FPS,
-        "last_frame_age": {
-            d: round(time.time() - t, 2) for d, t in latest_ts.items()
-        },
+        "last_frame_age": ages,
         # Should sit at SAMPLE_RATE. Anything less is voice never captured.
         "audio_rate_hz": audio_hz,
         "audio_rate_target": SAMPLE_RATE,
         "video_kbps": video_kbps,
         "video_fps_actual": video_fps,
+        "video_fps_recent": video_fps_recent,
         # Cumulative, so a caller can difference two polls. The averages above
         # are since-connect and get meaningless once the device idles.
         "counters": {

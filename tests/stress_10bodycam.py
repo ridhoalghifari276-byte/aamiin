@@ -7,7 +7,7 @@ MJPEG stream. Prints per-device stats and aggregates.
 
 Usage:
     python stress_10bodycam.py --server http://127.0.0.1:7890 --token X01040688 \
-        --num-cams 10 --num-viewers 10 --duration 60 --mode live
+        --num-cams 20 --num-viewers 0 --duration 45 --mode live
 """
 
 from __future__ import annotations
@@ -52,17 +52,12 @@ async def sender(
     jpeg_bytes: bytes,
     running: asyncio.Event,
 ):
-    """Pushes JPEG frames over WS /ws/device at the configured target FPS.
-
-    Mirrors the firmware: 1-byte kind (0x01) + JPEG payload. Server treats
-    these as new live frames; face detection and record path are also
-    exercised when 'mode' is set to 'video' for at least one device.
-    """
+    """Pushes JPEG frames over WS /ws/device at the configured target FPS."""
     url = f"{server}/ws/device?device={stats.device}&token={token}"
     stats.start_ts = time.monotonic()
     period = 1.0 / stats.target_fps
     try:
-        async with session.ws_connect(url, autoclose=False, autoping=True) as ws:
+        async with session.ws_connect(url, autoclose=False, autoping=True, heartbeat=20) as ws:
             next_t = time.monotonic()
             while running.is_set():
                 now = time.monotonic()
@@ -74,7 +69,6 @@ async def sender(
                 stats.frames_sent += 1
                 stats.latencies_ms.append((time.monotonic() - t_send) * 1000.0)
                 next_t += period
-                # keep only last 1000 latency samples
                 if len(stats.latencies_ms) > 1000:
                     stats.latencies_ms = stats.latencies_ms[-1000:]
     except Exception as e:
@@ -98,7 +92,6 @@ async def viewer(
                 return
             buf = b""
             boundary = b"--frame"
-            last = time.monotonic()
             async for chunk in resp.content.iter_chunked(8192):
                 if not running.is_set():
                     return
@@ -113,32 +106,53 @@ async def viewer(
                     if next_idx < 0:
                         buf = buf[idx:]
                         break
-                    chunk_bytes = buf[idx + len(boundary):next_idx]
+                    chunk_bytes = buf[idx + len(boundary) : next_idx]
                     buf = buf[next_idx:]
                     if b"\r\n\r\n" in chunk_bytes:
-                        head, _, body = chunk_bytes.partition(b"\r\n\r\n")
+                        _head, _, body = chunk_bytes.partition(b"\r\n\r\n")
                         body = body.rstrip(b"\r\n")
                         stats.frames_recv += 1
                         stats.bytes_recv += len(body)
                         stats.last_recv_ts = time.monotonic()
-                        last = stats.last_recv_ts
     except Exception as e:
         print(f"[viewer {stats.device}] {e}", file=sys.stderr)
     stats.end_ts = time.monotonic()
 
 
-async def poll_health(session: aiohttp.ClientSession, server: str, duration: float) -> list[dict]:
-    """Sample /health every second during the run for CPU/RAM-like signals."""
-    snapshots = []
+async def poll_health(server: str, duration: float) -> list[dict]:
+    """Dedicated session so sender WS flood does not starve /health sampling."""
+    snapshots: list[dict] = []
     deadline = time.monotonic() + duration
-    while time.monotonic() < deadline:
-        try:
-            async with session.get(f"{server}/health", timeout=aiohttp.ClientTimeout(total=4)) as r:
-                data = await r.json()
-                snapshots.append(data)
-        except Exception:
-            pass
-        await asyncio.sleep(1.0)
+    timeout = aiohttp.ClientTimeout(total=5)
+    connector = aiohttp.TCPConnector(limit=4, force_close=True)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        while time.monotonic() < deadline:
+            try:
+                async with session.get(f"{server}/health") as r:
+                    data = await r.json()
+                    snaps = {
+                        "t": time.time(),
+                        "online": data.get("online_count", len(data.get("devices") or [])),
+                        "devices": data.get("devices") or [],
+                        "ai_throttle": data.get("ai_throttle") or {},
+                        "video_fps_recent": data.get("video_fps_recent") or {},
+                        "last_frame_age": data.get("last_frame_age") or {},
+                    }
+                    snapshots.append(snaps)
+                    ages = [v for k, v in snaps["last_frame_age"].items() if str(k).startswith("stress-")]
+                    age_min = min(ages) if ages else None
+                    recent = snaps["video_fps_recent"]
+                    recent_n = len([k for k in recent if str(k).startswith("stress-")])
+                    th = snaps["ai_throttle"]
+                    print(
+                        f"[health] online={snaps['online']} tier={th.get('tier')} "
+                        f"q={th.get('ingest_q')} stress_recent_fps_n={recent_n} "
+                        f"stress_age_min={age_min}",
+                        flush=True,
+                    )
+            except Exception as e:
+                print(f"[health] error: {e}", flush=True)
+            await asyncio.sleep(2.0)
     return snapshots
 
 
@@ -163,15 +177,22 @@ def print_table(stats: list[DeviceStats], snapshots: list[dict]):
             f"{drop_pct:>9.2f} {pct(lat, 50):>8.1f} {pct(lat, 95):>8.1f} {s.bytes_sent:>10}"
         )
     print("-" * 100)
+    peak = max((s.get("online") or 0) for s in snapshots) if snapshots else 0
+    print(f"PEAK devices_online during run: {peak}")
     if snapshots:
-        latest = snapshots[-1]
-        devs = latest.get("devices") or []
-        cpu_hint = latest.get("counters", {}) if latest else {}
-        print(f"SERVER HEALTH: devices_online={len(devs)} {devs}")
-        if "video_fps_actual" in latest:
-            print(f"  per-device video_fps_actual={latest.get('video_fps_actual')}")
-        if "audio_rate_hz" in latest:
-            print(f"  per-device audio_rate_hz={latest.get('audio_rate_hz')}")
+        best = max(snapshots, key=lambda s: s.get("online") or 0)
+        print(
+            f"BEST SNAPSHOT: online={best.get('online')} tier={(best.get('ai_throttle') or {}).get('tier')} "
+            f"devices={(best.get('devices') or [])[:8]}"
+        )
+        recent = best.get("video_fps_recent") or {}
+        if recent:
+            vals = [v for k, v in recent.items() if str(k).startswith("stress-")]
+            if vals:
+                print(
+                    f"  stress video_fps_recent: n={len(vals)} "
+                    f"avg={sum(vals)/len(vals):.1f} min={min(vals):.1f} max={max(vals):.1f}"
+                )
     print("=" * 100)
 
 
@@ -194,39 +215,44 @@ async def main():
     for i in range(args.num_cams):
         if args.mode == "recordall":
             mode = "video"
-            jpeg = jpeg_1080p
             fps = 15
         elif args.mode == "record1" and i == 0:
             mode = "video"
-            jpeg = jpeg_1080p
             fps = 15
         else:
             mode = "live"
-            jpeg = jpeg_720p
             fps = 30
-        stats.append(
-            DeviceStats(
-                device=f"stress-{i:02d}",
-                mode=mode,
-                target_fps=fps,
-            )
-        )
+        stats.append(DeviceStats(device=f"stress-{i:02d}", mode=mode, target_fps=fps))
 
     running = asyncio.Event()
     running.set()
 
-    async with aiohttp.ClientSession() as session:
+    sender_connector = aiohttp.TCPConnector(limit=0, limit_per_host=0)
+    async with aiohttp.ClientSession(connector=sender_connector) as session:
         senders = [
-            asyncio.create_task(sender(session, args.server, args.token, s, jpeg_720p if s.mode == "live" else jpeg_1080p, running))
+            asyncio.create_task(
+                sender(
+                    session,
+                    args.server,
+                    args.token,
+                    s,
+                    jpeg_720p if s.mode == "live" else jpeg_1080p,
+                    running,
+                )
+            )
             for s in stats
         ]
         viewers = [
             asyncio.create_task(viewer(session, args.server, s, running))
             for s in stats[: args.num_viewers]
         ]
-        health = asyncio.create_task(poll_health(session, args.server, args.duration))
+        health = asyncio.create_task(poll_health(args.server, args.duration))
 
-        print(f"Running stress: {args.num_cams} cams × {args.num_viewers} viewers for {args.duration}s · mode={args.mode}")
+        print(
+            f"Running stress: {args.num_cams} cams × {args.num_viewers} viewers "
+            f"for {args.duration}s · mode={args.mode}",
+            flush=True,
+        )
         await asyncio.sleep(args.duration)
         running.clear()
         for t in senders + viewers:
@@ -243,6 +269,7 @@ async def main():
         "duration_sec": args.duration,
         "mode": args.mode,
         "num_cams": args.num_cams,
+        "peak_online": max((s.get("online") or 0) for s in snapshots) if snapshots else 0,
         "stats": [
             {
                 "device": s.device,
@@ -256,7 +283,7 @@ async def main():
             }
             for s in stats
         ],
-        "server_snapshots": snapshots[-3:],
+        "server_snapshots": snapshots,
     }
     out_path = os.path.join(os.path.dirname(__file__), "stress_results.json")
     with open(out_path, "w") as f:
