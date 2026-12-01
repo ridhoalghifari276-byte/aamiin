@@ -1306,7 +1306,7 @@
           <ul id="object-list" hidden></ul>
         </div>
         <div class="strip-wrap">
-          <div class="strip-label">Online Preview · Max 10</div>
+          <div class="strip-label">Online Preview · Max 20</div>
           <div id="stream-strip" class="stream-strip"></div>
         </div>
       </section>
@@ -1471,7 +1471,7 @@
     const archiveDevicesEl = document.getElementById("archive-devices");
     const faceDevicesEl = document.getElementById("face-devices");
 
-    const MAX_STRIP = 10;
+    const MAX_STRIP = 20;
     let currentDevice = new URLSearchParams(location.search).get("device") || "bodycam-01";
     let archiveDevice = currentDevice;
     let facesDevice = currentDevice;
@@ -1900,9 +1900,10 @@
       const faceIv = th.face_interval_sec != null ? th.face_interval_sec : "?";
       const objIv = th.object_interval_sec != null ? th.object_interval_sec : "?";
       const focus = th.yolo_focus_only ? " · YOLO fokus kamera aktif" : "";
+      const faceFocus = th.face_focus_only ? " · Face fokus" : "";
       el.textContent =
         "AI " + tier + " · online " + online + "/" + strong + " kuat (max " + max + ")" +
-        " · face " + faceIv + "s · yolo " + objIv + "s" + focus;
+        " · face " + faceIv + "s · yolo " + objIv + "s" + focus + faceFocus;
     }
 
     function renderObjectList(st) {

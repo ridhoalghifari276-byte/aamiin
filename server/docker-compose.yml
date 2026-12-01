@@ -32,6 +32,13 @@ services:
       PQTALKIE_TOKEN: ""
       DATA_DIR: /data
       AI_URL: http://ai-service:8001
+      AI_STRONG_CAMS: "6"
+      AI_MAX_CAMS: "20"
+      AI_FACE_FOCUS_CAMS: "12"
+      INGEST_WORKERS: "12"
+      INGEST_Q_MAX: "1024"
+      AUDIO_Q_MAX: "2048"
+      MJPEG_MAX: "48"
       # ESP32-S3-CAM dipasang horizontal → putar frame agar tegak (0/90/180/270)
       CAMERA_ROTATE: "270"
       # Copy of each finished frame. Ignored if the bridge container is down.
