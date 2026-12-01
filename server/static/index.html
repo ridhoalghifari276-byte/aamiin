@@ -1301,6 +1301,7 @@
         <div id="wall" class="wall"></div>
         <div class="object-panel" id="object-panel">
           <div class="strip-label">Objek terdeteksi (YOLO)</div>
+          <div id="ai-throttle-status" class="empty">AI throttle: …</div>
           <div id="object-empty" class="empty">Menunggu deteksi…</div>
           <ul id="object-list" hidden></ul>
         </div>
@@ -1883,6 +1884,25 @@
         el.innerHTML = "<span>" + label + "</span>";
         f.faceLayer.appendChild(el);
       });
+    }
+
+    function updateAiThrottleStatus(th) {
+      const el = document.getElementById("ai-throttle-status");
+      if (!el) return;
+      if (!th) {
+        el.textContent = "AI throttle: …";
+        return;
+      }
+      const online = th.online != null ? th.online : 0;
+      const strong = th.strong_cams != null ? th.strong_cams : 6;
+      const max = th.max_cams != null ? th.max_cams : 10;
+      const tier = (th.tier || "?").toUpperCase();
+      const faceIv = th.face_interval_sec != null ? th.face_interval_sec : "?";
+      const objIv = th.object_interval_sec != null ? th.object_interval_sec : "?";
+      const focus = th.yolo_focus_only ? " · YOLO fokus kamera aktif" : "";
+      el.textContent =
+        "AI " + tier + " · online " + online + "/" + strong + " kuat (max " + max + ")" +
+        " · face " + faceIv + "s · yolo " + objIv + "s" + focus;
     }
 
     function renderObjectList(st) {
@@ -2983,6 +3003,7 @@
         onlineDevices.forEach((id) => knownDevices.add(id));
         onlineCountEl.textContent = onlineDevices.length + " ONLINE";
         netStatusEl.textContent = onlineDevices.length ? "Uplink active" : "Link standby";
+        updateAiThrottleStatus(data.ai_throttle);
 
         if (!currentDevice && onlineDevices.length) currentDevice = onlineDevices[0];
         if (!archiveDevice && currentDevice) archiveDevice = currentDevice;

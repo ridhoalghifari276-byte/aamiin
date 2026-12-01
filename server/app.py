@@ -505,11 +505,16 @@ LIVE_FPS = int(os.getenv("LIVE_FPS", "30"))
 LIVE_MAX_SIDE = 640
 # Frames above this are record-HD. Viewers get a downscaled copy, not the original.
 LIVE_PREVIEW_MAX = 48 * 1024
-FACE_INTERVAL_SEC = 0.75
-OBJECT_INTERVAL_SEC = 1.25
+FACE_INTERVAL_SEC = float(os.getenv("FACE_INTERVAL_SEC", "0.75"))
+OBJECT_INTERVAL_SEC = float(os.getenv("OBJECT_INTERVAL_SEC", "1.25"))
+# Capacity guide for this gateway + single CPU ai-service (YOLOv8n + InsightFace).
+# Streaming alone is tuned for 10 units; full Face+YOLO stays strong around 6.
+AI_STRONG_CAMS = int(os.getenv("AI_STRONG_CAMS", "6"))
+AI_MAX_CAMS = int(os.getenv("AI_MAX_CAMS", "10"))
 MAX_RECORDINGS_PER_DEVICE = 80
 last_face_submit: dict[str, float] = defaultdict(float)
 last_object_submit: dict[str, float] = defaultdict(float)
+_ai_throttle_cache: dict = {"t": 0.0, "online": 0, "profile": {}}
 WS_IDLE_SEC = 45.0
 # 10-user scene: 6 simultaneous MJPEG viewers was the hard wall — bump to 32
 # so 10 viewers + headroom for recordings doesn't trigger 503s.
@@ -1350,21 +1355,97 @@ def store_live_frame(device: str, data: bytes) -> float:
     return now
 
 
-def _face_due(device: str, now: float) -> bool:
-    """Decide if a face pass is due for this device.
+def _ai_queue_pressure() -> float:
+    """Scale factor from ingest backlog (1.0 = normal)."""
+    try:
+        q = ingest_q.qsize()
+    except Exception:
+        q = 0
+    if q >= 256:
+        return 2.5
+    if q >= 128:
+        return 2.0
+    if q >= 64:
+        return 1.5
+    if q >= 32:
+        return 1.2
+    return 1.0
 
-    10-user scene: any online device gets face detection by default; the dashboard
-    can still narrow it down by toggling the per-device watch flag (set to False
-    to silence). Removes the previous "only fullscreen" gate that hid faces from
-    the live strip entirely.
+
+def ai_throttle_profile(online: int | None = None) -> dict:
+    """Auto-throttle Face/YOLO cadence from online bodycam count + queue pressure.
+
+    Strong full-AI target: AI_STRONG_CAMS (default 6).
+    Absolute designed stream fleet: AI_MAX_CAMS (default 10).
+    Above strong count, YOLO only runs on cams with a fresh dashboard watch heartbeat.
     """
+    n = int(online if online is not None else len(online_ids()))
+    n = max(0, n)
+    pressure = _ai_queue_pressure()
+    if n <= 2:
+        tier = "light"
+        face_iv, obj_iv = 0.55, 0.90
+    elif n <= AI_STRONG_CAMS:
+        tier = "normal"
+        face_iv, obj_iv = 0.85, 1.40
+    elif n <= 8:
+        tier = "heavy"
+        face_iv, obj_iv = 1.40, 2.40
+    elif n <= AI_MAX_CAMS:
+        tier = "max"
+        face_iv, obj_iv = 2.00, 3.80
+    else:
+        tier = "overload"
+        face_iv, obj_iv = 3.00, 6.00
+
+    face_iv = max(FACE_INTERVAL_SEC * 0.7, face_iv) * pressure
+    obj_iv = max(OBJECT_INTERVAL_SEC * 0.7, obj_iv) * pressure
+    yolo_focus_only = n > AI_STRONG_CAMS
+    profile = {
+        "online": n,
+        "tier": tier,
+        "pressure": round(pressure, 2),
+        "face_interval_sec": round(face_iv, 3),
+        "object_interval_sec": round(obj_iv, 3),
+        "yolo_focus_only": yolo_focus_only,
+        "strong_cams": AI_STRONG_CAMS,
+        "max_cams": AI_MAX_CAMS,
+        "ingest_q": ingest_q.qsize(),
+        "note": (
+            f"Full Face+YOLO kuat sampai ~{AI_STRONG_CAMS} unit; "
+            f"stream armada sampai {AI_MAX_CAMS}. "
+            + ("YOLO fokus ke kamera yang sedang ditonton." if yolo_focus_only else "YOLO aktif di semua unit watched.")
+        ),
+    }
+    _ai_throttle_cache["t"] = time.time()
+    _ai_throttle_cache["online"] = n
+    _ai_throttle_cache["profile"] = profile
+    return profile
+
+
+def _object_focus_ok(device: str, profile: dict) -> bool:
+    """When overloaded, YOLO only on cams with a fresh dashboard watch heartbeat."""
+    if object_engine is None:
+        return False
+    if not object_engine.watching(device):
+        return False
+    if not profile.get("yolo_focus_only"):
+        return True
+    with object_engine._lock:
+        ts = object_engine._watch.get(device)
+    if ts is None or ts <= 0:
+        return False
+    return (time.time() - float(ts)) <= object_engine.watch_sec
+
+
+def _face_due(device: str, now: float) -> bool:
+    """Decide if a face pass is due for this device (auto-throttled)."""
     if face_engine is None:
         return False
-    # If the dashboard explicitly silenced this device, skip.
     if not face_engine.watching(device):
         return False
-    n = max(1, len(online_ids()))
-    interval = max(FACE_INTERVAL_SEC, 0.15 * n)
+    profile = ai_throttle_profile()
+    interval = float(profile["face_interval_sec"])
     if (now - last_face_submit[device]) < interval:
         return False
     last_face_submit[device] = now
@@ -1372,13 +1453,13 @@ def _face_due(device: str, now: float) -> bool:
 
 
 def _object_due(device: str, now: float) -> bool:
-    """Schedule YOLO object detection slightly slower than face passes."""
+    """Schedule YOLO object detection with auto-throttle / focus shedding."""
     if object_engine is None:
         return False
-    if not object_engine.watching(device):
+    profile = ai_throttle_profile()
+    if not _object_focus_ok(device, profile):
         return False
-    n = max(1, len(online_ids()))
-    interval = max(OBJECT_INTERVAL_SEC, 0.25 * n)
+    interval = float(profile["object_interval_sec"])
     if (now - last_object_submit[device]) < interval:
         return False
     last_object_submit[device] = now
@@ -1568,6 +1649,7 @@ def health():
         "faces": faces_n,
         "objects": objects_n,
         "yolo": bool(object_engine and object_engine.ai_url),
+        "ai_throttle": ai_throttle_profile(len(devices)),
         "camera_rotate": CAMERA_ROTATE,
         "pqtalkie_url": pqtalkie.PQTALKIE_URL,
         "target_fps": TARGET_FPS,
