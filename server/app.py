@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from faces import FaceEngine
-from objects import ObjectEngine
+from objects import ObjectEngine, relabel_persons_with_faces
 from tenants import TenantStore, User, DEFAULT_GROUP_ID
 import pqtalkie
 
@@ -902,6 +902,16 @@ def require_device_access(user: User | None, device: str) -> None:
     tenant_store.ensure_device(device)
     if not tenant_store.can_access_device(user, device):
         raise HTTPException(403, "device not in your group")
+
+
+def objects_overlay_for(device: str) -> dict:
+    """YOLO overlay with person boxes renamed to registered face identities."""
+    if not object_engine:
+        return {"enabled": False, "bboxes": [], "scores": [], "labels": [], "priority": [], "frame": [0, 0]}
+    ov = object_engine.live_overlay(device)
+    if face_engine:
+        ov = relabel_persons_with_faces(ov, face_engine.live_overlay(device))
+    return ov
 
 
 def _incoming_api_token(
@@ -2914,7 +2924,7 @@ async def ws_live(websocket: WebSocket, device: str = "bodycam-01", access_token
                         last_overlay = blob
                         await websocket.send_text(blob)
                 if object_engine:
-                    ov = object_engine.live_overlay(device)
+                    ov = objects_overlay_for(device)
                     blob = json.dumps({"t": "objects", **ov}, separators=(",", ":"))
                     if blob != last_objects:
                         last_objects = blob
@@ -3150,8 +3160,45 @@ def list_objects(
         return {"ok": False, "items": [], "status": {}}
     if device:
         require_device_access(user, device)
-    status = object_engine.status(device) if device else object_engine.status(None)
-    items = object_engine.list_detections(device)
+    if device:
+        status = objects_overlay_for(device)
+        items = []
+        boxes = status.get("bboxes") or []
+        scores = status.get("scores") or []
+        labels = status.get("labels") or []
+        pri = status.get("priority") or []
+        for i, bbox in enumerate(boxes):
+            items.append(
+                {
+                    "device": device,
+                    "label": labels[i] if i < len(labels) else "object",
+                    "score": scores[i] if i < len(scores) else 0.0,
+                    "bbox": bbox,
+                    "priority": bool(pri[i]) if i < len(pri) else False,
+                }
+            )
+    else:
+        status = object_engine.status(None)
+        items = object_engine.list_detections(None)
+        if face_engine:
+            fused = []
+            by_dev: dict[str, list] = {}
+            for it in items:
+                by_dev.setdefault(str(it.get("device") or ""), []).append(it)
+            for did, group in by_dev.items():
+                ov = {
+                    "bboxes": [g["bbox"] for g in group],
+                    "scores": [g["score"] for g in group],
+                    "labels": [g["label"] for g in group],
+                    "priority": [g["priority"] for g in group],
+                }
+                ov = relabel_persons_with_faces(ov, face_engine.live_overlay(did))
+                for i, g in enumerate(group):
+                    g = dict(g)
+                    if i < len(ov.get("labels") or []):
+                        g["label"] = ov["labels"][i]
+                    fused.append(g)
+            items = fused
     assert tenant_store is not None and user is not None
     items = [i for i in items if tenant_store.can_access_device(user, str(i.get("device") or ""))]
     return {"ok": True, "status": status, "items": items}
@@ -3426,7 +3473,7 @@ async def ws_ext_live(websocket: WebSocket, device: str = "bodycam-01"):
                         last_overlay = blob
                         await websocket.send_text(blob)
                 if object_engine:
-                    ov = object_engine.live_overlay(unit)
+                    ov = objects_overlay_for(unit)
                     blob = json.dumps({"t": "objects", **ov}, separators=(",", ":"))
                     if blob != last_objects:
                         last_objects = blob

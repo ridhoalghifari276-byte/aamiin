@@ -2181,6 +2181,48 @@
       };
     }
 
+    function faceInsidePerson(face, person) {
+      const fx = face[0], fy = face[1], fw = face[2], fh = face[3];
+      const px = person[0], py = person[1], pw = person[2], ph = person[3];
+      if (!(fw > 0 && fh > 0 && pw > 0 && ph > 0)) return 0;
+      const cx = fx + fw * 0.5, cy = fy + fh * 0.5;
+      if (!(px <= cx && cx <= px + pw && py <= cy && cy <= py + ph)) return 0;
+      const x1 = Math.max(fx, px), y1 = Math.max(fy, py);
+      const x2 = Math.min(fx + fw, px + pw), y2 = Math.min(fy + fh, py + ph);
+      const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+      return inter / (fw * fh);
+    }
+
+    function fusePersonLabels(objSt, faceSt) {
+      if (!objSt) return objSt;
+      const labels = (objSt.labels || []).slice();
+      const boxes = objSt.bboxes || [];
+      const fboxes = (faceSt && faceSt.bboxes) || [];
+      const names = (faceSt && faceSt.names) || [];
+      if (!labels.length || !boxes.length || !fboxes.length) return objSt;
+      const named = [];
+      fboxes.forEach((fb, i) => {
+        const name = String(names[i] || "").trim();
+        if (!name || /^(unknown|unk|\?|none|null)$/i.test(name)) return;
+        named.push({ fb, name, used: false });
+      });
+      const personLike = /^(person|pedestrian|man|woman|boy|girl)$/i;
+      labels.forEach((label, i) => {
+        if (!personLike.test(String(label || "")) || !boxes[i]) return;
+        let best = 0.18, bestIdx = -1;
+        named.forEach((n, j) => {
+          if (n.used) return;
+          const score = faceInsidePerson(n.fb, boxes[i]);
+          if (score > best) { best = score; bestIdx = j; }
+        });
+        if (bestIdx >= 0) {
+          labels[i] = named[bestIdx].name;
+          named[bestIdx].used = true;
+        }
+      });
+      return Object.assign({}, objSt, { labels });
+    }
+
     function drawFaceOverlay(st) {
       lastFaceMsg = st || null;
       const f = feeds.get(currentDevice);
@@ -2208,6 +2250,8 @@
         el.innerHTML = "<span>" + label + "</span>";
         f.faceLayer.appendChild(el);
       });
+      // When a registered face is recognized, refresh YOLO person→name labels.
+      if (lastObjectMsg) drawObjectOverlay(lastObjectMsg, true);
     }
 
     function updateAiThrottleStatus(th) {
@@ -2261,19 +2305,20 @@
       });
     }
 
-    function drawObjectOverlay(st) {
-      lastObjectMsg = st || null;
-      renderObjectList(st);
+    function drawObjectOverlay(st, fromFaceRefresh) {
+      if (!fromFaceRefresh) lastObjectMsg = st || null;
+      const fused = fusePersonLabels(st || lastObjectMsg, lastFaceMsg);
+      renderObjectList(fused);
       const f = feeds.get(currentDevice);
       if (!f || !f.objectLayer) return;
       f.objectLayer.innerHTML = "";
-      if (!objectsOn || !st || st.enabled === false) return;
-      const boxes = st.bboxes || [];
-      const labels = st.labels || [];
-      const scores = st.scores || [];
-      const pri = st.priority || [];
-      const fw = (st.frame && st.frame[0]) || 0;
-      const fh = (st.frame && st.frame[1]) || 0;
+      if (!objectsOn || !fused || fused.enabled === false) return;
+      const boxes = fused.bboxes || [];
+      const labels = fused.labels || [];
+      const scores = fused.scores || [];
+      const pri = fused.priority || [];
+      const fw = (fused.frame && fused.frame[0]) || 0;
+      const fh = (fused.frame && fused.frame[1]) || 0;
       const target = f.liveCanvas || f.img;
       boxes.forEach((b, i) => {
         const src = fw && fh

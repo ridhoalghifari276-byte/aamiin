@@ -21,6 +21,89 @@ PRIORITY_LABELS = {
     "cell phone",
 }
 
+PERSON_LABELS = {"person", "pedestrian", "man", "woman", "boy", "girl"}
+
+
+def _box_iou(a: list, b: list) -> float:
+    ax, ay, aw, ah = [float(v) for v in a[:4]]
+    bx, by, bw, bh = [float(v) for v in b[:4]]
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0:
+        return 0.0
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _face_inside_person(face: list, person: list) -> float:
+    """How much of the face box sits inside the YOLO person box (0..1)."""
+    fx, fy, fw, fh = [float(v) for v in face[:4]]
+    px, py, pw, ph = [float(v) for v in person[:4]]
+    if fw <= 0 or fh <= 0 or pw <= 0 or ph <= 0:
+        return 0.0
+    cx, cy = fx + fw * 0.5, fy + fh * 0.5
+    if not (px <= cx <= px + pw and py <= cy <= py + ph):
+        return 0.0
+    x1, y1 = max(fx, px), max(fy, py)
+    x2, y2 = min(fx + fw, px + pw), min(fy + fh, py + ph)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    return inter / (fw * fh)
+
+
+def relabel_persons_with_faces(
+    object_overlay: dict[str, Any],
+    face_overlay: dict[str, Any] | None,
+    *,
+    min_score: float = 0.18,
+) -> dict[str, Any]:
+    """Replace YOLO 'person' labels with registered face names when boxes overlap."""
+    if not object_overlay:
+        return object_overlay or {}
+    out = dict(object_overlay)
+    labels = list(out.get("labels") or [])
+    boxes = list(out.get("bboxes") or [])
+    if not labels or not boxes or not face_overlay:
+        return out
+    face_boxes = list(face_overlay.get("bboxes") or [])
+    face_names = list(face_overlay.get("names") or [])
+    if not face_boxes:
+        return out
+
+    named: list[tuple[list, str]] = []
+    for i, fb in enumerate(face_boxes):
+        name = face_names[i] if i < len(face_names) else None
+        name = str(name or "").strip()
+        if not name or name.lower() in ("unknown", "unk", "?", "none", "null"):
+            continue
+        if len(fb) < 4:
+            continue
+        named.append((fb, name))
+    if not named:
+        return out
+
+    used_faces: set[int] = set()
+    for i, label in enumerate(labels):
+        if i >= len(boxes):
+            break
+        if str(label or "").strip().lower() not in PERSON_LABELS:
+            continue
+        person = boxes[i]
+        best_j = -1
+        best = min_score
+        for j, (fb, _name) in enumerate(named):
+            if j in used_faces:
+                continue
+            score = max(_box_iou(person, fb), _face_inside_person(fb, person))
+            if score > best:
+                best = score
+                best_j = j
+        if best_j >= 0:
+            labels[i] = named[best_j][1]
+            used_faces.add(best_j)
+    out["labels"] = labels
+    return out
+
 
 class ObjectEngine:
     """Periodic object detection per bodycam device against AI_URL/detect."""
