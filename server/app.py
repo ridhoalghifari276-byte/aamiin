@@ -5,7 +5,7 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-import asyncio, time, os, wave, struct, subprocess, threading, uuid, json, queue, socket
+import asyncio, time, os, wave, struct, subprocess, threading, uuid, json, queue, socket, hmac
 import shutil
 
 import cv2
@@ -836,14 +836,28 @@ def extract_thumb_from_mp4(item: dict) -> str | None:
     return None
 
 
-def auth(device, token):
+def device_token_ok(device: str | None, token: str | None) -> bool:
+    """ESP ingest auth: shared BODYCAM_TOKEN or per-device BODYCAM_API_TOKENS.
+
+    IMPORTANT: presence of a per-device API token must NOT reject the shared
+    firmware token. HTTP already accepted both; /ws/device used to require
+    only the per-device value and silently dropped live JPEG/audio.
+    """
+    device = (device or "").strip()
+    token = (token or "").strip()
     if not device or not token:
+        return False
+    if TOKEN and hmac.compare_digest(token, TOKEN):
+        return True
+    expected = DEVICE_API_TOKENS.get(device)
+    if expected and hmac.compare_digest(token, expected):
+        return True
+    return False
+
+
+def auth(device, token):
+    if not device_token_ok(device, token):
         raise HTTPException(401, "unauthorized")
-    if token == TOKEN:
-        return
-    if DEVICE_API_TOKENS.get(device) == token:
-        return
-    raise HTTPException(401, "unauthorized")
 
 
 def _bearer(authorization: str | None) -> str:
@@ -2656,24 +2670,9 @@ async def ws_device(websocket: WebSocket):
     await websocket.accept()
     device = websocket.query_params.get("device") or ""
     token = websocket.query_params.get("token") or ""
-    import json
-    import hmac
 
-    device_tokens = json.loads(
-        os.getenv("BODYCAM_API_TOKENS", "{}")
-    )
-    expected_token = device_tokens.get(device)
-
-    if expected_token is not None:
-        authorized = bool(token) and hmac.compare_digest(
-            token, expected_token
-        )
-    else:
-        authorized = bool(device and token) and hmac.compare_digest(
-            token, TOKEN
-        )
-
-    if not device or not authorized:
+    if not device_token_ok(device, token):
+        print(f"[ws-device] auth failed device={device or '-'}", flush=True)
         await websocket.close(code=1008)
         return
     if tenant_store is not None:
@@ -2748,18 +2747,9 @@ async def ws_audio(websocket: WebSocket):
     await websocket.accept()
     device = websocket.query_params.get("device") or ""
     token = websocket.query_params.get("token") or ""
-    import json
-    import hmac
 
-    device_tokens = json.loads(os.getenv("BODYCAM_API_TOKENS", "{}"))
-    expected_token = device_tokens.get(device)
-
-    if expected_token is not None:
-        authorized = bool(token) and hmac.compare_digest(token, expected_token)
-    else:
-        authorized = bool(device and token) and hmac.compare_digest(token, TOKEN)
-
-    if not device or not authorized:
+    if not device_token_ok(device, token):
+        print(f"[ws-audio] auth failed device={device or '-'}", flush=True)
         await websocket.close(code=4401)
         return
     print(f"[ws-audio] connected {device}", flush=True)
