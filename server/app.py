@@ -3503,6 +3503,15 @@ def webrtc_page():
     return FileResponse(page, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/admin")
+def admin_page():
+    """Standalone superadmin page: create groups/users only (not live)."""
+    page = STATIC / "admin.html"
+    if not page.exists():
+        raise HTTPException(404, "admin page missing")
+    return FileResponse(page, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/")
 def ui():
     # The audio worklet is inlined in this page, so a cached copy would keep
