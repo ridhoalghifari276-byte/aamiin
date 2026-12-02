@@ -1122,6 +1122,32 @@ def online_ids() -> list[str]:
     return sorted(ids)
 
 
+def enrich_visual_state(device: str, st: dict | None = None) -> dict:
+    """If fresh JPEG frames exist, keep dashboard visual live.
+
+    ESP state posts can lag or default to stream/visual=false while the cam is
+    already pushing frames (and audio). Without this, the UI blacks out video
+    even though /ws/live has frames and /ws/liveaudio plays fine.
+    """
+    out = dict(st or {})
+    ts = float(latest_ts.get(device) or 0.0)
+    age = (time.time() - ts) if ts else 1e9
+    has_frame = bool(latest.get(device)) and age <= max(5.0, float(ONLINE_TTL))
+    if has_frame:
+        out["stream"] = True
+        # Honor explicit operator blackout only when no fresh frames are landing.
+        out["visual"] = True
+        out.setdefault("has_frame", True)
+        out["frame_age"] = round(age, 2)
+    else:
+        out.setdefault("stream", False)
+        out.setdefault("visual", False)
+        out["has_frame"] = False
+        if ts:
+            out["frame_age"] = round(age, 2)
+    return out
+
+
 def _session_active(sid: str | None) -> Session | None:
     if not sid:
         return None
@@ -1718,7 +1744,7 @@ def health():
     objects_n = len(object_engine.list_detections(None)) if object_engine else 0
     radios = pqtalkie.status()
     for d, st in list(states.items()):
-        copy = dict(st)
+        copy = enrich_visual_state(d, st)
         r = radios.get(d) or {}
         copy["radio"] = bool(r.get("ready"))
         copy["radio_tx"] = bool(r.get("tx"))
@@ -1732,6 +1758,10 @@ def health():
         copy["radio_tx_chunks"] = int(r.get("tx_chunks") or 0)
         copy["sos_err"] = r.get("sos_err") or ""
         states[d] = copy
+    # Devices with frames but no ESP state post yet still need visual flags.
+    for d in devices:
+        if d not in states:
+            states[d] = enrich_visual_state(d, {"device": d})
     return {
         "ok": True,
         "devices": devices,
@@ -2100,18 +2130,24 @@ def get_device_state(
         st = device_state.get(device)
     radio = pqtalkie.status(device) or {}
     if not st:
+        base = enrich_visual_state(
+            device,
+            {
+                "stream": False,
+                "audio": False,
+                "video": False,
+                "visual": False,
+                "nightvision": False,
+                "ptt": False,
+                "sos": False,
+                "gps": False,
+                "gps_rx": False,
+                "lat": None,
+                "lon": None,
+            },
+        )
         return {
-            "stream": False,
-            "audio": False,
-            "video": False,
-            "visual": False,
-            "nightvision": False,
-            "ptt": False,
-            "sos": False,
-            "gps": False,
-            "gps_rx": False,
-            "lat": None,
-            "lon": None,
+            **base,
             "radio": bool(radio.get("ready")),
             "radio_tx": bool(radio.get("tx")),
             "radio_err": radio.get("error") or "",
@@ -2121,8 +2157,9 @@ def get_device_state(
             "device": device,
             "ptt_radio": radio,
         }
+    enriched = enrich_visual_state(device, st)
     return {
-        **st,
+        **enriched,
         "device": device,
         "radio": bool(radio.get("ready")),
         "radio_tx": bool(radio.get("tx")),

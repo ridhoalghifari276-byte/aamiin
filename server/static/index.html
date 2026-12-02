@@ -1859,6 +1859,10 @@
           if (!res.ok) throw new Error(data.detail || "Login gagal");
           await applySession(data);
           await refreshDevices();
+          if (currentDevice) {
+            renderMainFeed();
+            startLiveCall(currentDevice);
+          }
           setFaceEnabled(faceOn);
           setObjectsEnabled(objectsOn);
           autoSpeakerFromDevice = true;
@@ -2061,6 +2065,11 @@
 
     function isVisualLive() {
       if (effectiveRecMode() === "audio") return false;
+      // Fresh frames from the cam override a stale/false ESP state flag.
+      // This is the common "audio works, video blackout" failure mode.
+      if (lastFrameAge <= 5 || (lastFrameAt && performance.now() - lastFrameAt < 3000)) {
+        return true;
+      }
       if (!deviceStreamOn) return false;
       if (deviceVisualOn === false && effectiveRecMode() !== "video") return false;
       return true;
@@ -2142,6 +2151,9 @@
       pendingJpeg = null;
       try {
         const bmp = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+        deviceStreamOn = true;
+        deviceVisualOn = true;
+        lastFrameAge = 0;
         if (f.liveCanvas) {
           // Mount orientation stays a canvas transform. Operator rotate/flip
           // is applied on top of it, still without re-encoding the JPEG.
@@ -2158,6 +2170,7 @@
           if (prev && prev !== url) URL.revokeObjectURL(prev);
         }
         if (!f.liveCanvas) bmp.close();
+        f.root.classList.remove("blackout");
         f.empty.classList.add("hidden");
         fpsFrames += 1;
         const now = performance.now();
@@ -2175,6 +2188,11 @@
     }
 
     function applyLiveJpeg(bytes) {
+      // Arriving JPEG means the cam is visually live — clear blackout gates
+      // before the decode path so the first frame is not dropped.
+      deviceStreamOn = true;
+      deviceVisualOn = true;
+      lastFrameAge = 0;
       pendingJpeg = bytes;
       if (!jpegBusy) pumpLiveJpeg();
     }
@@ -2810,8 +2828,18 @@
         st.radio_label = st.ptt_radio.label || "";
         st.radio_token = !!st.ptt_radio.has_token;
       }
-      if ("stream" in st) deviceStreamOn = !!st.stream;
-      if ("visual" in st) deviceVisualOn = !!st.visual;
+      const freshFrame =
+        (typeof st.frame_age === "number" && st.frame_age <= 5) ||
+        !!st.has_frame ||
+        lastFrameAge <= 5 ||
+        (lastFrameAt && performance.now() - lastFrameAt < 3000);
+      if ("stream" in st) {
+        // Never drop a live picture because of a stale empty state payload.
+        deviceStreamOn = !!st.stream || freshFrame;
+      }
+      if ("visual" in st) {
+        deviceVisualOn = !!st.visual || freshFrame;
+      }
       if ("nightvision" in st) deviceNightOn = !!st.nightvision;
       const did = st.device || currentDevice;
       deviceInfoMap[did] = Object.assign(
@@ -2824,6 +2852,7 @@
         const mode = st.video ? "video" : st.audio ? "audio" : null;
         deviceRecMode = mode;
       }
+      applyVisualMode();
 
       if (!speakerOn) {
         autoSpeakerFromDevice = true;
@@ -3901,6 +3930,11 @@
       const ok = await restoreSession();
       if (!ok) return;
       await refreshDevices();
+      // Always re-open live video after auth — boot may have opened WS too early.
+      if (currentDevice) {
+        renderMainFeed();
+        startLiveCall(currentDevice);
+      }
       setFaceEnabled(faceOn);
       setObjectsEnabled(objectsOn);
       autoSpeakerFromDevice = true;
