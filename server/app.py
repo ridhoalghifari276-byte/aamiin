@@ -1578,14 +1578,9 @@ def accept_jpeg(device: str, data: bytes, session_id: str | None, session_mode: 
     livekit_submit(1, device, data)
     now = time.time()
     heavy = len(data) > LIVE_PREVIEW_MAX
-    if not heavy:
-        store_live_frame(device, data)
-    else:
-        with lock:
-            touch_device(device)
-            video_bytes[device] += len(data)
-            video_frames[device] += 1
-            video_window_frames[device] += 1
+    # Always publish something immediately so /ws/live and latest.jpg never go
+    # blank while the preview worker is busy decoding a large frame.
+    store_live_frame(device, data)
     rec_path, do_face, do_object = claim_frame_work(device, now, session_id, session_mode)
     if heavy or rec_path is not None or do_face or do_object:
         enqueue_frame((device, data, rec_path, do_face, heavy, do_object))

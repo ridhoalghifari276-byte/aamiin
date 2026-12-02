@@ -2063,13 +2063,19 @@
       });
     }
 
+    function hasFreshPicture() {
+      return (
+        lastFrameAge <= 5 ||
+        (lastFrameAt && performance.now() - lastFrameAt < 3000)
+      );
+    }
+
     function isVisualLive() {
+      // Picture always wins. ESP often reports audio=true while live streaming,
+      // which previously forced a permanent blackout even with frames present.
+      if (hasFreshPicture()) return true;
+      if (uiRecMode === "audio") return false;
       if (effectiveRecMode() === "audio") return false;
-      // Fresh frames from the cam override a stale/false ESP state flag.
-      // This is the common "audio works, video blackout" failure mode.
-      if (lastFrameAge <= 5 || (lastFrameAt && performance.now() - lastFrameAt < 3000)) {
-        return true;
-      }
       if (!deviceStreamOn) return false;
       if (deviceVisualOn === false && effectiveRecMode() !== "video") return false;
       return true;
@@ -2089,11 +2095,15 @@
           if (ctx) ctx.clearRect(0, 0, f.liveCanvas.width, f.liveCanvas.height);
         }
         f.empty.classList.remove("hidden");
-        const audioHold = effectiveRecMode() === "audio";
+        const audioHold = effectiveRecMode() === "audio" || uiRecMode === "audio";
         f.empty.innerHTML = audioHold
           ? "<strong>REC AUDIO</strong><span>Gambar live dimatikan, audio tetap direkam</span>"
-          : "<strong>STREAM OFF</strong><span>GPIO 21 — layar hitam. Tekan lagi untuk live.</span>";
+          : "<strong>STREAM OFF</strong><span>GPIO 21 — layar hitam. Tekan lagi untuk live. Jika audio terdengar, refresh / cek frame.</span>";
         f.liveEl.textContent = audioHold ? "AUDIO" : "OFF";
+      } else if (hasFreshPicture()) {
+        f.root.classList.remove("blackout");
+        f.empty.classList.add("hidden");
+        f.liveEl.textContent = (deviceNightOn ? "NIGHT " : "LIVE ") + (liveFps ? (liveFps + " FPS") : "");
       } else {
         f.liveEl.textContent = (deviceNightOn ? "NIGHT " : "LIVE ") + (liveFps ? (liveFps + " FPS") : "");
       }
@@ -2197,12 +2207,35 @@
       if (!jpegBusy) pumpLiveJpeg();
     }
 
+    let snapPollBusy = false;
+    async function pollLiveSnapshot(device) {
+      if (snapPollBusy || !authToken || !device || document.hidden) return;
+      if (lastFrameAt && performance.now() - lastFrameAt < 1200) return;
+      snapPollBusy = true;
+      try {
+        const res = await apiFetch(
+          "/api/v1/latest.jpg?device=" + encodeURIComponent(device) + "&annotate=0&t=" + Date.now(),
+          { cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.length > 128 && buf[0] === 0xff && buf[1] === 0xd8) {
+          applyLiveJpeg(buf);
+        }
+      } catch (_) {
+      } finally {
+        snapPollBusy = false;
+      }
+    }
+
     function startLiveCall(device) {
       stopLiveCall();
       fpsFrames = 0;
       liveFps = 0;
       fpsTick = 0;
       if (!device) return;
+      // Immediate HTTP snapshot so the wall is never blank while WS warms up.
+      pollLiveSnapshot(device);
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const ws = new WebSocket(
         proto + "://" + location.host + withAccessToken("/ws/live?device=" + encodeURIComponent(device))
@@ -2239,12 +2272,12 @@
         const buf = new Uint8Array(ev.data);
         if (buf.length < 2) return;
         // Video only: voice has its own socket so it never queues behind a JPEG.
+        // Accept both prefixed (0x01+JPEG) and raw JPEG payloads.
         if (buf[0] === 1) applyLiveJpeg(buf.subarray(1));
+        else if (buf[0] === 0xff && buf[1] === 0xd8) applyLiveJpeg(buf);
       };
       ws.onerror = () => {
-        if (!isVisualLive()) return;
-        const f = feeds.get(device);
-        if (f && !f.img.getAttribute("src")) f.img.src = streamUrl(device);
+        pollLiveSnapshot(device);
       };
     }
 
@@ -2848,10 +2881,9 @@
         st
       );
       rememberGps(did, deviceInfoMap[did]);
-      if ("video" in st || "audio" in st) {
-        const mode = st.video ? "video" : st.audio ? "audio" : null;
-        deviceRecMode = mode;
-      }
+      // Do NOT map ESP audio/video flags to deviceRecMode — those flags are
+      // often true during normal live uplink and were blanking the picture.
+      // Recording mode comes only from active_sessions / UI toggles.
       applyVisualMode();
 
       if (!speakerOn) {
@@ -3965,6 +3997,11 @@
       if (document.hidden || !authToken) return;
       refreshDevices();
     }, 2500);
+    setInterval(() => {
+      if (document.hidden || !authToken || !currentDevice) return;
+      if (currentView() !== "live") return;
+      pollLiveSnapshot(currentDevice);
+    }, 700);
     setInterval(() => {
       if (!authToken || document.hidden) return;
       if (faceOn && currentDevice && currentView() === "live") {
