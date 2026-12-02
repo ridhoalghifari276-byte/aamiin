@@ -65,7 +65,9 @@ if CAMERA_ROTATE not in (0, 90, 180, 270):
     CAMERA_ROTATE = 270
 
 latest = {}
-latest_ts = {}
+latest_ts = {}  # updated ONLY when a real JPEG is stored
+last_seen = {}  # any uplink (state / audio / jpeg) — used for "online"
+jpeg_rejects: dict[str, int] = defaultdict(int)
 # Live PCM in RAM: 125 ms chunks. 40 of them ≈ 5 s of slack so a browser that
 # stalls for a moment resumes from real audio instead of finding it overwritten.
 audio_live = defaultdict(lambda: deque(maxlen=40))
@@ -1107,12 +1109,16 @@ def finalize_session(sess: Session) -> dict:
 
 
 def touch_device(device: str):
-    latest_ts[device] = time.time()
+    """Mark device as seen. Does NOT imply a live JPEG exists."""
+    last_seen[device] = time.time()
 
 
 def online_ids() -> list[str]:
     now = time.time()
     ids = set()
+    for d, t in last_seen.items():
+        if now - t <= ONLINE_TTL:
+            ids.add(d)
     for d, t in latest_ts.items():
         if now - t <= ONLINE_TTL:
             ids.add(d)
@@ -1132,19 +1138,21 @@ def enrich_visual_state(device: str, st: dict | None = None) -> dict:
     out = dict(st or {})
     ts = float(latest_ts.get(device) or 0.0)
     age = (time.time() - ts) if ts else 1e9
-    has_frame = bool(latest.get(device)) and age <= max(5.0, float(ONLINE_TTL))
+    jpeg = latest.get(device)
+    has_frame = bool(jpeg) and age <= max(5.0, float(ONLINE_TTL))
+    out["has_frame"] = has_frame
+    out["jpeg_bytes"] = len(jpeg) if jpeg else 0
+    out["jpeg_rejects"] = int(jpeg_rejects.get(device) or 0)
     if has_frame:
         out["stream"] = True
-        # Honor explicit operator blackout only when no fresh frames are landing.
         out["visual"] = True
-        out.setdefault("has_frame", True)
         out["frame_age"] = round(age, 2)
     else:
-        out.setdefault("stream", False)
-        out.setdefault("visual", False)
-        out["has_frame"] = False
+        # Keep ESP-reported stream/visual as-is; only clear frame_age noise.
         if ts:
             out["frame_age"] = round(age, 2)
+        else:
+            out["frame_age"] = None
     return out
 
 
@@ -1420,6 +1428,7 @@ def store_live_frame(device: str, data: bytes) -> float:
     with lock:
         latest[device] = data
         latest_ts[device] = now
+        last_seen[device] = now
         audio_since.setdefault(device, now)
         video_bytes[device] += len(data)
         video_frames[device] += 1
@@ -1574,6 +1583,16 @@ def accept_jpeg(device: str, data: bytes, session_id: str | None, session_mode: 
     """LD frames go straight to viewers. HD record frames are preview-scaled off-loop."""
     # A torn piece still starts with FFD8 and the browser paints a color strip.
     if len(data) < 128 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+        jpeg_rejects[device] += 1
+        if jpeg_rejects[device] <= 5 or jpeg_rejects[device] % 50 == 0:
+            head = data[:4].hex() if data else "-"
+            tail = data[-4:].hex() if data and len(data) >= 4 else "-"
+            print(
+                f"[frame] reject {device} len={len(data)} head={head} tail={tail} "
+                f"n={jpeg_rejects[device]}",
+                flush=True,
+            )
+        touch_device(device)
         return
     livekit_submit(1, device, data)
     now = time.time()
@@ -1734,7 +1753,10 @@ def health():
         if win_elapsed >= 2.0:
             video_window_frames = defaultdict(int)
             video_window_start = now
-        ages = {d: round(now - t, 2) for d, t in latest_ts.items()}
+        ages = {d: round(now - t, 2) for d, t in latest_ts.items() if latest.get(d)}
+        seen_ages = {d: round(now - t, 2) for d, t in last_seen.items()}
+        jpeg_n = {d: len(b) for d, b in latest.items() if b}
+        rejects = dict(jpeg_rejects)
     faces_n = len(face_engine.captures) if face_engine else 0
     objects_n = len(object_engine.list_detections(None)) if object_engine else 0
     radios = pqtalkie.status()
@@ -1773,6 +1795,9 @@ def health():
         "target_fps": TARGET_FPS,
         "live_fps": LIVE_FPS,
         "last_frame_age": ages,
+        "last_seen_age": seen_ages,
+        "jpeg_bytes": jpeg_n,
+        "jpeg_rejects": rejects,
         # Should sit at SAMPLE_RATE. Anything less is voice never captured.
         "audio_rate_hz": audio_hz,
         "audio_rate_target": SAMPLE_RATE,
